@@ -52,6 +52,10 @@ trait WPVibe_CLI_Theme {
 		if ( empty( $positional[0] ) ) {
 			return $this->error_result( __( 'Theme slug required.', 'vibe-ai' ) );
 		}
+		$refused = $this->theme_path_refusal( $positional[0] );
+		if ( null !== $refused ) {
+			return $this->error_result( $refused );
+		}
 		$theme = wp_get_theme( $positional[0] );
 		if ( ! $theme->exists() ) {
 			/* translators: %s: theme slug */
@@ -97,6 +101,10 @@ trait WPVibe_CLI_Theme {
 		$refused = $this->draft_activation_refusal( $positional[0] );
 		if ( $refused ) {
 			return $refused;
+		}
+		$refused = $this->theme_path_refusal( $positional[0] );
+		if ( null !== $refused ) {
+			return $this->error_result( $refused );
 		}
 		$theme = wp_get_theme( $positional[0] );
 		if ( ! $theme->exists() ) {
@@ -160,6 +168,10 @@ trait WPVibe_CLI_Theme {
 	private function handle_theme_get( $positional, $flags ) {
 		if ( empty( $positional[0] ) ) {
 			return $this->error_result( __( 'Theme slug required. Usage: theme get <slug>', 'vibe-ai' ) );
+		}
+		$refused = $this->theme_path_refusal( $positional[0] );
+		if ( null !== $refused ) {
+			return $this->error_result( $refused );
 		}
 		$theme = wp_get_theme( $positional[0] );
 		if ( ! $theme->exists() ) {
@@ -577,6 +589,81 @@ trait WPVibe_CLI_Theme {
 		return sprintf( __( '\'%s\' is not a theme folder name (it contains a slash, a backslash, or is . or ..), so it is refused. Nothing was changed. Use the folder name theme list shows.', 'vibe-ai' ), (string) $slug );
 	}
 
+	/** Like theme_slug_refusal(), but WordPress also lists themes one folder down (collection/theme), and those stay usable. */
+	private function theme_path_refusal( $slug ) {
+		$refusal = $this->theme_slug_refusal( $slug );
+		if ( null === $refusal ) {
+			return null;
+		}
+		$parts  = explode( '/', (string) $slug );
+		$listed = 2 === count( $parts ) && WPVibe_Draft_Lock::valid_slug( $parts[0] ) && WPVibe_Draft_Lock::valid_slug( $parts[1] )
+			&& array_key_exists( $slug, wp_get_themes( array( 'errors' => null ) ) );
+		return $listed ? null : $refusal;
+	}
+
+	/** On a case-insensitive disk another spelling finds the live theme, and deleting a symlinked folder empties what it points to. */
+	private function theme_folder_refusal( $slug ) {
+		// delete_theme() always works in the default themes folder.
+		$root = rtrim( get_theme_root(), '/\\' );
+		if ( is_link( $root . '/' . $slug ) ) {
+			/* translators: %s: theme slug */
+			return sprintf( __( '\'%s\' is a symbolic link, so it is refused: deleting it could remove the files of the folder it points to. Nothing was changed. Removing the link in the host\'s file manager or over SFTP leaves its target untouched.', 'vibe-ai' ), $slug );
+		}
+		$names = is_dir( $root ) ? scandir( $root ) : array( $slug );
+		if ( ! is_array( $names ) || ! in_array( $slug, $names, true ) ) {
+			/* translators: %s: the slug as given */
+			return sprintf( __( '\'%s\' is not the exact folder name of an installed theme, so it is refused. Nothing was changed. Use the slug exactly as theme list shows it.', 'vibe-ai' ), $slug );
+		}
+		$link = $this->theme_folder_link( $root . '/' . $slug );
+		if ( null === $link ) {
+			return null;
+		}
+		/* translators: 1: theme slug, 2: the link's path inside the theme folder */
+		return sprintf( __( '\'%1$s\' holds a symbolic link (%2$s), so it is refused: deleting the theme would remove the files the link points to. Nothing was changed. Removing the link in the host\'s file manager or over SFTP leaves its target untouched.', 'vibe-ai' ), $slug, $link );
+	}
+
+	/** The first symbolic link inside $dir, relative to it, found without following any: delete_theme() deletes through one. */
+	private function theme_folder_link( $dir, $rel = '' ) {
+		$names = scandir( $dir . $rel );
+		foreach ( is_array( $names ) ? $names : array() as $name ) {
+			if ( '.' === $name || '..' === $name ) {
+				continue;
+			}
+			$path = $rel . '/' . $name;
+			if ( is_link( $dir . $path ) ) {
+				return ltrim( $path, '/' );
+			}
+			$found = is_dir( $dir . $path ) ? $this->theme_folder_link( $dir, $path ) : null;
+			if ( null !== $found ) {
+				return $found;
+			}
+		}
+		return null;
+	}
+
+	/** Whether $slug's folder is the $active theme's, or holds it, however either is spelled or linked. */
+	private function theme_folder_is( $slug, $active ) {
+		if ( $slug === $active ) {
+			return true;
+		}
+		$folder = rtrim( get_theme_root(), '/\\' ) . '/' . $slug;
+		$live   = rtrim( get_theme_root( $active ), '/\\' ) . '/' . $active;
+		if ( ! file_exists( $folder ) || ! file_exists( $live ) ) {
+			return false;
+		}
+		$a    = stat( $folder );
+		$b    = stat( $live );
+		$same = $a['ino'] && $b['ino']
+			? $a['ino'] === $b['ino'] && $a['dev'] === $b['dev']
+			: 0 === strcasecmp( (string) realpath( $folder ), (string) realpath( $live ) );
+		if ( $same ) {
+			return true;
+		}
+		// A folder holding the live theme (collection/nested, or the target of a live symlink) deletes it too. Case-blind, so it fails safe.
+		$outer = realpath( $folder ) . DIRECTORY_SEPARATOR;
+		return 0 === strncasecmp( (string) realpath( $live ), $outer, strlen( $outer ) );
+	}
+
 	private function handle_theme_delete( $positional, $flags ) {
 		if ( empty( $positional[0] ) ) {
 			return $this->error_result( __( 'Theme slug required. Usage: theme delete <slug> [<slug>...]', 'vibe-ai' ) );
@@ -602,11 +689,16 @@ trait WPVibe_CLI_Theme {
 				$results[] = array( 'target' => $slug, 'status' => 'error', 'error' => 'not found' );
 				continue;
 			}
-			if ( get_stylesheet() === $slug ) {
+			$folder_refusal = $this->theme_folder_refusal( $slug );
+			if ( null !== $folder_refusal ) {
+				$results[] = array( 'target' => $slug, 'status' => 'error', 'error' => $folder_refusal );
+				continue;
+			}
+			if ( $this->theme_folder_is( $slug, get_stylesheet() ) ) {
 				$results[] = array( 'target' => $slug, 'status' => 'error', 'error' => __( 'cannot delete the active theme', 'vibe-ai' ) );
 				continue;
 			}
-			if ( get_template() === $slug ) {
+			if ( $this->theme_folder_is( $slug, get_template() ) ) {
 				$results[] = array( 'target' => $slug, 'status' => 'error', 'error' => __( 'cannot delete the parent of the active child theme', 'vibe-ai' ) );
 				continue;
 			}
@@ -654,6 +746,7 @@ trait WPVibe_CLI_Theme {
 		$results = array();
 		// A theme with no mods returns false, which (array) would turn into one bogus row.
 		foreach ( is_array( $mods ) ? $mods : array() as $key => $value ) {
+			$value     = self::mask_secrets( (string) $key, $value ); // As option get masks theme_mods_*.
 			$results[] = array(
 				'key'   => (string) $key,
 				'value' => is_scalar( $value ) ? (string) $value : wp_json_encode( $value ),
@@ -678,11 +771,11 @@ trait WPVibe_CLI_Theme {
 		if ( ! empty( $flags['all'] ) ) {
 			$mods = get_theme_mods();
 			foreach ( is_array( $mods ) ? $mods : array() as $key => $value ) {
-				$rows[] = array( 'key' => (string) $key, 'value' => $value );
+				$rows[] = array( 'key' => (string) $key, 'value' => self::mask_secrets( (string) $key, $value ) );
 			}
 		} else {
 			foreach ( $positional as $mod ) {
-				$rows[] = array( 'key' => (string) $mod, 'value' => get_theme_mod( (string) $mod, null ) );
+				$rows[] = array( 'key' => (string) $mod, 'value' => self::mask_secrets( (string) $mod, get_theme_mod( (string) $mod, null ) ) );
 			}
 		}
 		if ( isset( $flags['field'] ) ) {

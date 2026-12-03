@@ -231,10 +231,69 @@ class WPVibe_Content_Files {
 		return WPVibe_File_Ops::path_matches( $pattern, $full ? $path : substr( $path, strlen( $base ) + 1 ) );
 	}
 
+	/**
+	 * A missing folder's 404, naming the folders in its nearest existing parent (#1811): a client that sends guessed paths in
+	 * parallel gets the answer with each one, before it reads any recovery. One level only, and each name through resolve(),
+	 * so nothing a listing leaves out (hidden folders, links, uploads) is named. Audited as a listing: if that cannot be
+	 * recorded, the plain 404 names nothing.
+	 */
+	private function missing_folder( $directory, $error ) {
+		$parts = explode( '/', trim( (string) $directory, '/' ) );
+		while ( $parts ) {
+			array_pop( $parts );
+			$parent = implode( '/', $parts );
+			$dir    = $this->resolve( $parent, true );
+			if ( is_wp_error( $dir ) ) {
+				if ( 'not_found' === $dir->get_error_code() ) {
+					continue;
+				}
+				return $error;
+			}
+			$names = array();
+			$more  = false;
+			try {
+				$seen     = 0;
+				$deadline = microtime( true ) + self::MAX_SECONDS;
+				foreach ( new DirectoryIterator( $dir ) as $item ) {
+					if ( ++$seen > self::MAX_ENTRIES || microtime( true ) > $deadline ) {
+						$more = true;
+						break;
+					}
+					if ( $item->isDot() || $item->isLink() || ! $item->isDir() ) {
+						continue;
+					}
+					$name = $item->getFilename();
+					if ( ! is_wp_error( $this->resolve( ( '' === $parent ? '' : $parent . '/' ) . $name, true ) ) ) {
+						$names[] = $name;
+					}
+				}
+			} catch ( UnexpectedValueException $e ) {
+				return $error;
+			}
+			sort( $names );
+			if ( count( $names ) > 100 ) {
+				$names = array_slice( $names, 0, 100 );
+				$more  = true;
+			}
+			if ( ! WPVibe_Audit_Log::log_execution( array(
+				'operation'      => 'content_file_list',
+				'command'        => 'list_files',
+				'params'         => array( 'scope' => 'wp-content', 'directory' => $directory, 'pattern' => null ),
+				'result_summary' => sprintf( 'Folder not found; named %d folders in "%s"', count( $names ), $parent ),
+			) ) ) {
+				return $error;
+			}
+			$where = '' === $parent ? 'at the top of wp-content' : sprintf( 'in "%s"', $parent );
+			$list  = $names ? implode( ', ', $names ) . ( $more ? ', and more' : '' ) : 'none';
+			return new WP_Error( 'not_found', sprintf( '%s Folders %s: %s.', $error->get_error_message(), $where, $list ), $error->get_error_data() );
+		}
+		return $error;
+	}
+
 	public function list_files( $pattern = null, $directory = '' ) {
 		$full = $this->resolve( $directory, true );
 		if ( is_wp_error( $full ) ) {
-			return $full;
+			return 'not_found' === $full->get_error_code() ? $this->missing_folder( $directory, $full ) : $full;
 		}
 		$base  = trim( (string) $directory, '/' );
 		$stack = array( array( $full, $directory ) );

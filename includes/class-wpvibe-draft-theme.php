@@ -23,6 +23,70 @@ class WPVibe_Draft_Theme {
 	// Saved Site Editor rows are keyed to a theme slug, not to its files, so a publish leaves them behind.
 	const SITE_EDITOR_TYPES = array( 'wp_template', 'wp_template_part', 'wp_global_styles' );
 
+	// The live theme's files as the draft was copied from them (#1732); publish compares the live theme against it.
+	const SOURCE_FILES_OPTION = 'wpvibe_draft_source_files';
+	// Above this many files only the overall hash is kept, so the option stays small; the refusal then names no files.
+	const SOURCE_FILES_LISTED = 3000;
+
+	/**
+	 * A theme folder's files: 'hash' over every file's path and contents, and 'files' (path => md5), or null past
+	 * SOURCE_FILES_LISTED. Symbolic links to folders are not followed. Null when the folder can't be read.
+	 */
+	private static function theme_files( $dir ) {
+		$files = array();
+		try {
+			$items = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $dir, FilesystemIterator::SKIP_DOTS ) );
+			foreach ( $items as $item ) {
+				if ( $item->isFile() ) {
+					// An unreadable file counts by its path alone.
+					$files[ str_replace( '\\', '/', substr( $item->getPathname(), strlen( $dir ) + 1 ) ) ] = (string) @md5_file( $item->getPathname() ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				}
+			}
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+		ksort( $files, SORT_STRING );
+		return array(
+			'hash'  => md5( serialize( $files ) ),
+			'files' => count( $files ) <= self::SOURCE_FILES_LISTED ? $files : null,
+		);
+	}
+
+	/** Records the live theme's files as they are now, as what the draft is measured against. */
+	private static function record_source_files( $live_dir ) {
+		$files = self::theme_files( $live_dir );
+		if ( null !== $files ) {
+			update_option( self::SOURCE_FILES_OPTION, $files, false );
+		}
+	}
+
+	/**
+	 * The live theme's changes since the draft was copied from it, as sorted paths (empty when there are too many files
+	 * to list), or null when it is unchanged or the draft has no record of it (made before this check, or a new theme).
+	 * A change is reported once: the record moves to the live theme as it is now, so publishing again goes ahead.
+	 */
+	private static function live_changes_since_draft( $live_dir ) {
+		$before = get_option( self::SOURCE_FILES_OPTION );
+		if ( ! is_array( $before ) || empty( $before['hash'] ) || ! is_dir( $live_dir ) ) {
+			return null;
+		}
+		$now = self::theme_files( $live_dir );
+		if ( null === $now || $now['hash'] === $before['hash'] ) {
+			return null;
+		}
+		update_option( self::SOURCE_FILES_OPTION, $now, false );
+		$changed = array();
+		if ( is_array( $before['files'] ?? null ) && is_array( $now['files'] ) ) {
+			foreach ( array_keys( $now['files'] + $before['files'] ) as $path ) {
+				if ( ( $before['files'][ $path ] ?? null ) !== ( $now['files'][ $path ] ?? null ) ) {
+					$changed[] = (string) $path;
+				}
+			}
+			sort( $changed, SORT_STRING );
+		}
+		return $changed;
+	}
+
 	/** @return array[] Published Site Editor rows saved for a theme slug. */
 	public static function saved_customizations( $slug ) {
 		$posts = get_posts( array(
@@ -246,6 +310,7 @@ class WPVibe_Draft_Theme {
 			);
 		}
 
+		$source_files = self::theme_files( $source );
 		try {
 			$result = $this->copy_directory( $source, $dest );
 		} catch ( \Throwable $e ) {
@@ -284,6 +349,10 @@ class WPVibe_Draft_Theme {
 		if ( is_wp_error( $registered ) ) {
 			// The copy is whole but unrecorded: left in place, the retry the error suggests would stop at it (#1370).
 			return $this->abandon_partial_dir( $dest, $registered );
+		}
+		// Read before the copy: a change landing during it then shows as a live change at publish, never as one the draft has.
+		if ( null !== $source_files ) {
+			update_option( self::SOURCE_FILES_OPTION, $source_files, false );
 		}
 
 		list( $parked, $stuck ) = self::park_draft_rows( $draft_slug, $active_slug );
@@ -359,8 +428,13 @@ class WPVibe_Draft_Theme {
 
 	/** '<source>-wpvibe-draft' when only the source record survives and a real directory sits at that path; '' otherwise. */
 	private static function untracked_dir() {
+		return get_option( 'wpvibe_draft_theme' ) ? '' : self::source_draft_dir();
+	}
+
+	/** '<source>-wpvibe-draft' when a real directory sits at that path, whatever the draft record says; '' otherwise. */
+	private static function source_draft_dir() {
 		$source = get_option( 'wpvibe_draft_source' );
-		if ( get_option( 'wpvibe_draft_theme' ) || ! WPVibe_Draft_Lock::valid_slug( $source ) ) {
+		if ( ! WPVibe_Draft_Lock::valid_slug( $source ) ) {
 			return '';
 		}
 		$slug = $source . '-wpvibe-draft';
@@ -383,6 +457,8 @@ class WPVibe_Draft_Theme {
 	}
 
 	private function adopt( $slug ) {
+		// When this folder was copied from the live theme is unknown, so it has no record of the live theme's files.
+		delete_option( self::SOURCE_FILES_OPTION );
 		update_option( 'wpvibe_draft_theme', $slug );
 		if ( get_option( 'wpvibe_draft_theme' ) !== $slug || ! WPVibe_Draft_Lock::valid_draft() ) {
 			delete_option( 'wpvibe_draft_theme' );
@@ -429,7 +505,7 @@ class WPVibe_Draft_Theme {
 	}
 
 	private static function clear_draft_records() {
-		foreach ( array( 'wpvibe_draft_theme', 'wpvibe_draft_source', 'wpvibe_preview_token', 'wpvibe_preview_token_issued' ) as $key ) {
+		foreach ( array( 'wpvibe_draft_theme', 'wpvibe_draft_source', 'wpvibe_preview_token', 'wpvibe_preview_token_issued', self::SOURCE_FILES_OPTION ) as $key ) {
 			delete_option( $key );
 		}
 		if ( class_exists( 'WPVibe_Preview' ) ) {
@@ -667,16 +743,16 @@ class WPVibe_Draft_Theme {
 			return sprintf(
 				/* translators: 1: live dir, 2: backup dir, 3: theme slug */
 				__( 'ROLLBACK FAILED: the server refused to move the published theme out of \'%1$s\', so it is still live, and the previous theme is whole at \'%2$s\'. WPVibe moves the published theme back into the draft and the previous one back to \'%1$s\' the next time an administrator opens wp-admin. To recover the site now, rename \'%1$s\' to \'%1$s-wpvibe-draft\' and \'%2$s\' to \'%1$s\' with SFTP or the host file manager; if that folder is gone, run the WP-CLI command "theme restore-backup %3$s".', 'vibe-ai' ),
-				$live_dir,
-				$backup_dir,
+				self::site_relative( $live_dir ),
+				self::site_relative( $backup_dir ),
 				$source_slug
 			);
 		}
 		return sprintf(
 			/* translators: 1: backup dir, 2: live dir, 3: theme slug */
 			__( 'RESTORE FAILED: the previous theme is at \'%1$s\'. WPVibe moves it back to \'%2$s\' the next time an administrator opens wp-admin. To recover the site now, move it there by hand (SFTP or the host file manager); if that folder is gone, run the WP-CLI command "theme restore-backup %3$s".', 'vibe-ai' ),
-			$backup_dir,
-			$live_dir,
+			self::site_relative( $backup_dir ),
+			self::site_relative( $live_dir ),
 			$source_slug
 		);
 	}
@@ -730,6 +806,28 @@ class WPVibe_Draft_Theme {
 			return self::missing_error();
 		}
 
+		// Publishing replaces the live theme with the draft, so live changes made since the draft was copied (a deploy, SFTP,
+		// another tool) would leave the site with no word: the first publish after them is refused, naming them (#1732).
+		$live_changes = self::live_changes_since_draft( $live_dir );
+		if ( null !== $live_changes ) {
+			$shown = array_slice( $live_changes, 0, 10 );
+			$which = $live_changes
+				? implode( ', ', $shown ) . ( count( $live_changes ) > 10 ? ' ' . sprintf( /* translators: %d: number of further files */ __( 'and %d more', 'vibe-ai' ), count( $live_changes ) - 10 ) : '' )
+				: __( 'too many files to list', 'vibe-ai' );
+			return WPVibe_Draft_Lock::conflict_because(
+				'live_theme_changed',
+				sprintf(
+					/* translators: 1: theme folder, 2: comma-separated file paths, or a note that there are too many to list */
+					__( 'The live theme \'%1$s\' changed after this draft was copied from it (%2$s). Publishing replaces the live theme with the draft, so those changes would be gone from the live site (the backup zip would still hold them). Nothing was changed, and the draft is kept. Tell the user which files changed. If the changes should stay, bring them into the draft first. Publishing again goes ahead and replaces them, so publish again only once the user says to.', 'vibe-ai' ),
+					$source_slug,
+					$which
+				),
+				'invalid_input',
+				array( 'changed_files' => $shown ),
+				true
+			);
+		}
+
 		// The approved preview rendered without these rows, so setting them aside is the default; "keep" is an explicit choice.
 		$clashing = self::clashing_customizations( $source_slug, $draft_slug );
 		$saved    = 'keep' === $saved ? 'keep' : 'set_aside';
@@ -780,7 +878,7 @@ class WPVibe_Draft_Theme {
 				sprintf(
 					/* translators: %s: directory path */
 					__( 'The folder \'%s\' from an earlier publish is still in the themes folder, and WPVibe could not keep it as a backup zip and remove it (it holds symbolic links, a site uses it as its theme, or the backup could not be written under uploads). Nothing was changed; the live theme is untouched. Move that folder out of wp-content/themes with SFTP or the host file manager (it may be the only copy of an earlier version), then publish again.', 'vibe-ai' ),
-					$backup_dir
+					self::site_relative( $backup_dir )
 				),
 				WPVibe_Error_Contract::data( 'filesystem', false, array( 'status' => 500 ) )
 			);
@@ -799,7 +897,7 @@ class WPVibe_Draft_Theme {
 					sprintf(
 						/* translators: %s: error message */
 						__( 'Could not back up the live theme before publishing: %s The live theme is intact; nothing was modified. Fix the underlying filesystem issue (permissions, disk space) and retry.', 'vibe-ai' ),
-						$archived->get_error_message()
+						self::site_relative( $archived->get_error_message() )
 					),
 					WPVibe_Error_Contract::data( 'filesystem', false, array( 'status' => 500 ) )
 				);
@@ -832,7 +930,7 @@ class WPVibe_Draft_Theme {
 						sprintf(
 							/* translators: %s: error message */
 							__( 'Could not back up the live theme before publishing: %s The live theme is intact; nothing was modified. Fix the underlying filesystem issue (permissions, disk space) and retry.', 'vibe-ai' ),
-							$backup_result->get_error_message()
+							self::site_relative( $backup_result->get_error_message() )
 						),
 						WPVibe_Error_Contract::data( 'filesystem', false, array( 'status' => 500 ) )
 					);
@@ -925,6 +1023,9 @@ class WPVibe_Draft_Theme {
 					// Copied, the draft is still there and keeps its record.
 					if ( ! is_dir( $draft_dir ) ) {
 						self::clear_draft_records();
+					} else {
+						// The live theme holds the draft's files now: the next publish must not call them live changes (#1732).
+						self::record_source_files( $live_dir );
 					}
 					// The draft is live; the previous version is the archive, not this folder (#1624).
 					$this->drop_rollback_folder( $backup_dir );
@@ -1039,7 +1140,7 @@ class WPVibe_Draft_Theme {
 		}
 		if ( $leftover ) {
 			/* translators: %s: folder */
-			$message .= ' ' . sprintf( __( 'WPVibe could not delete the temporary folder \'%s\' the publish used, and tries again the next time an administrator opens wp-admin; you can also delete it with SFTP or the host file manager (the backup is the zip, not this folder).', 'vibe-ai' ), $backup_dir );
+			$message .= ' ' . sprintf( __( 'WPVibe could not delete the temporary folder \'%s\' the publish used, and tries again the next time an administrator opens wp-admin; you can also delete it with SFTP or the host file manager (the backup is the zip, not this folder).', 'vibe-ai' ), self::site_relative( $backup_dir ) );
 		}
 		if ( $settled['set_aside'] ) {
 			$message .= ' ' . sprintf(
@@ -1390,6 +1491,11 @@ class WPVibe_Draft_Theme {
 	}
 
 	private function delete_locked() {
+		// A bad draft record goes alone when a real draft folder exists: its source record is how that folder is found again.
+		if ( get_option( 'wpvibe_draft_theme' ) && ! WPVibe_Draft_Lock::valid_draft() && null !== self::invalid_record() && '' !== self::source_draft_dir() ) {
+			delete_option( 'wpvibe_draft_theme' );
+			self::record_draft_event( 'stale_cleared' );
+		}
 		if ( get_option( 'wpvibe_draft_theme' ) && ! WPVibe_Draft_Lock::valid_draft() ) {
 			$invalid = self::invalid_record();
 			if ( null === $invalid || ! self::clear_draft_records() ) {

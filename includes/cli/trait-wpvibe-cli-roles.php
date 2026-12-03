@@ -537,12 +537,7 @@ trait WPVibe_CLI_Roles {
 				return true;
 			}
 		}
-		foreach ( self::USER_META_SECRET_VALUE_PATTERNS as $pattern ) {
-			if ( preg_match( $pattern, $k ) ) {
-				return true;
-			}
-		}
-		return false;
+		return self::is_user_meta_secret_name( $k );
 	}
 
 	/**
@@ -1053,7 +1048,11 @@ trait WPVibe_CLI_Roles {
 			/* translators: %s: identifier */
 			return $this->error_result( sprintf( __( 'Invalid user ID, email or login: \'%s\'', 'vibe-ai' ), $positional[0] ) );
 		}
-		$key     = (string) $positional[1];
+		$key = (string) $positional[1];
+		// get_user_meta() returns every key for a falsy key ('' or '0'), which no per-key check below would see.
+		if ( ! $key ) {
+			return $this->error_result( __( 'A meta key is required: an empty or "0" key is not a single key. To see this user\'s keys, run `user meta list <id>`.', 'vibe-ai' ) );
+		}
 		$allowed = $this->meta_read_permission( 'user', (int) $user->ID, $key );
 		if ( true !== $allowed ) {
 			return $allowed;

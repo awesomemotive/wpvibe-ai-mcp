@@ -443,14 +443,21 @@ trait WPVibe_CLI_Security {
 		// overwrites a value just as unrecoverably with no gate at all — prompting on the
 		// narrow form mostly teaches people to approve routine work, which is how a gate
 		// stops carrying signal. The handler's own is_protected_meta() rail is unchanged.
-		if ( ! empty( $flags['force'] ) && 'post meta delete' === $command_key && ! isset( $positional[2] ) ) {
+		// An empty value is the all-rows wipe too (#1692): delete_metadata() unslashes the value and reads '' as "every row for
+		// the key", so a value that unslashes to '' (a lone backslash, as the handler passes it unslashed) counts as none.
+		$empty_value = isset( $positional[2] ) && '' === wp_unslash( (string) $positional[2] );
+		if ( ! empty( $flags['force'] ) && 'post meta delete' === $command_key && ( ! isset( $positional[2] ) || $empty_value ) ) {
 			$post_id = $positional[0] ?? '?';
 			$meta_key = $positional[1] ?? '?';
+			$dry_run  = $this->build_post_meta_delete_dry_run( $post_id, $meta_key, null );
+			if ( $empty_value ) {
+				$dry_run['note'] = __( 'The value argument is empty, which WordPress reads as no value: every row stored under this meta key is deleted.', 'vibe-ai' );
+			}
 			return array(
 				'operation' => 'post_meta_delete_force:' . $post_id . ':' . $meta_key,
 				/* translators: 1: meta key, 2: post ID */
 				'reason'    => sprintf( __( '--force overrides the protected-meta guard and deletes every \'%1$s\' row on post %2$s. Post meta is not stored in revisions, so page-builder layouts and template settings cannot be restored afterwards.', 'vibe-ai' ), $meta_key, $post_id ),
-				'dry_run'   => $this->build_post_meta_delete_dry_run( $post_id, $meta_key, null ),
+				'dry_run'   => $dry_run,
 			);
 		}
 
@@ -993,8 +1000,12 @@ trait WPVibe_CLI_Security {
 				if ( ! $theme->exists() ) {
 					return array( 'target' => $t, 'note' => __( 'not found', 'vibe-ai' ) );
 				}
-				$desc = array( 'target' => $t, 'name' => $theme->get( 'Name' ), 'version' => $theme->get( 'Version' ), 'active' => ( get_stylesheet() === $t ) );
-				if ( ! $desc['active'] && get_template() === $t ) {
+				$folder_refusal = $this->theme_folder_refusal( $t );
+				if ( null !== $folder_refusal ) {
+					return array( 'target' => $t, 'note' => $folder_refusal );
+				}
+				$desc = array( 'target' => $t, 'name' => $theme->get( 'Name' ), 'version' => $theme->get( 'Version' ), 'active' => $this->theme_folder_is( $t, get_stylesheet() ) );
+				if ( ! $desc['active'] && $this->theme_folder_is( $t, get_template() ) ) {
 					$desc['note'] = __( 'PARENT of the active child theme — deleting it breaks the site. Execution will refuse.', 'vibe-ai' );
 				}
 				return $desc;

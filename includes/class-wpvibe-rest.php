@@ -1246,6 +1246,17 @@ class WPVibe_REST {
 				}
 				return true;
 			}
+			// WPForms registers forms with map_meta_cap off, so core's edit_post needs a primitive no role has. Ask its own
+			// edit_form_single (#1753), for accounts with WPForms' manage capability: Pro also maps granted roles on a request
+			// carrying ?wpforms_form_preview, so its answer alone would let the URL widen who passes. This opens content/search;
+			// content/edit then refuses every form write (WPVibe_Content_Ops::wpforms_write_error).
+			if ( 'post' === $type && 'wpforms' === get_post_type( $post_id ) && function_exists( 'wpforms_current_user_can' ) ) {
+				$manage = wpforms_get_capability_manage_options();
+				if ( ! current_user_can( $manage ) ) {
+					return $this->missing_capability_error( $manage, $post_id );
+				}
+				return wpforms_current_user_can( 'edit_form_single', $post_id ) ? true : $this->missing_capability_error( 'edit_form_single', $post_id );
+			}
 			// The post's own edit_post, with no manage_options override: a post type's capabilities decide for every role
 			// (WordPress.org review 11-17, #1624).
 			return current_user_can( 'edit_post', $post_id ) ? true : $this->missing_capability_error( 'edit_post', $post_id );
@@ -1869,6 +1880,17 @@ class WPVibe_REST {
 	public static function check_sideload_file( $tmp, $filename, $can_unfiltered_upload, $detected_mime = null ) {
 		$size = is_file( $tmp ) ? (int) filesize( $tmp ) : 0;
 		if ( $size <= 0 ) {
+			// A full disk or an unwritable temp folder also leaves download_url() 0 bytes: check the folder can hold a write before blaming the URL.
+			$probe  = trailingslashit( dirname( $tmp ) ) . 'wpvibe-storage-probe-' . uniqid();
+			$stored = WPVibe_Theme_Backup::fs()->put_contents( $probe, str_repeat( '0', 65536 ) );
+			wp_delete_file( $probe );
+			if ( ! $stored ) {
+				return new WP_Error(
+					'write_failed',
+					__( 'The site could not save the downloaded file (0 bytes were written): its temporary folder is full or not writable. This is the site\'s storage, not the URL, so another URL will fail the same way. Ask the site owner or their host to free disk space or make the temporary folder writable, then retry.', 'vibe-ai' ),
+					WPVibe_Error_Contract::data( 'filesystem', false, array( 'status' => 500 ) )
+				);
+			}
 			return new WP_Error(
 				'empty_file',
 				__( 'The URL returned an empty file (0 bytes), so there is nothing to add to the Media Library. Check that the URL points directly at the image file rather than an HTML page, a login redirect, or a hotlink-protected asset.', 'vibe-ai' ),
@@ -2343,7 +2365,12 @@ class WPVibe_REST {
 			'url'     => $url,
 			'force'   => true,
 		) );
-		return rest_ensure_response( array( 'navigating' => $url ) );
+		// The connected account's own live reload switch (#1609), so the Worker doesn't tell the AI the browser moved when that
+		// user's pages ignore navigation (#1636). The switch acts as a page loads: a tab opened before it was turned off still follows.
+		return rest_ensure_response( array(
+			'navigating'  => $url,
+			'live_reload' => ! WPVibe_Live_Reload::is_off_for( get_current_user_id() ),
+		) );
 	}
 
 	// ------------------------------------------------------------------

@@ -387,7 +387,15 @@ class WPVibe_Elementor {
 
 	private function save_document( $document, array $data, int $created_id ) {
 		try {
-			return $document->save( array( 'elements' => $data ) );
+			$saved = $document->save( array( 'elements' => $data ) );
+			// Document::save() returns false, having saved nothing, when Elementor won't let the current user edit the post.
+			if ( false === $saved ) {
+				if ( $created_id > 0 ) {
+					wp_delete_post( $created_id, true );
+				}
+				return self::save_refused( $created_id > 0 ? __( 'The post it created has been deleted.', 'vibe-ai' ) : __( 'The existing post kept its previous layout.', 'vibe-ai' ) );
+			}
+			return $saved;
 		} catch ( \Throwable $e ) {
 			if ( $created_id > 0 ) {
 				wp_delete_post( $created_id, true );
@@ -403,6 +411,26 @@ class WPVibe_Elementor {
 				WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) )
 			);
 		}
+	}
+
+	/**
+	 * Elementor's own edit check, the one Document::save() runs (Role Manager, post type, trash). An update asks it
+	 * before writing anything, so a refusal leaves the title, status and document type as they were.
+	 */
+	private static function elementor_refuses_edit( $post_id ) {
+		return is_callable( array( '\Elementor\User', 'is_current_user_can_edit' ) ) && ! \Elementor\User::is_current_user_can_edit( $post_id );
+	}
+
+	private static function save_refused( $outcome ) {
+		return new WP_Error(
+			'elementor_save_refused',
+			sprintf(
+				/* translators: %s: what happened to the post. */
+				__( 'Elementor refused to save this layout for the connected user, so it was not saved. Elementor does this when the user\'s role is excluded under Elementor > Role Manager, when Elementor is not enabled for this post type (Elementor > Settings), or when the post is in the trash. %s', 'vibe-ai' ),
+				$outcome
+			),
+			WPVibe_Error_Contract::data( 'capability_role', false, array( 'status' => 403 ) )
+		);
 	}
 
 	private function try_step( array &$warnings, callable $fn, string $code, string $context = '' ) {
@@ -824,6 +852,9 @@ class WPVibe_Elementor {
 			if ( $locked ) {
 				return $locked;
 			}
+			if ( self::elementor_refuses_edit( (int) $id ) ) {
+				return self::save_refused( __( 'Nothing on the post was changed.', 'vibe-ai' ) );
+			}
 			$undo_id = self::snapshot_published_page( $post, $warnings );
 			$update  = array( 'ID' => $id );
 			if ( $title ) {
@@ -1062,6 +1093,9 @@ class WPVibe_Elementor {
 			$post = get_post( $id );
 			if ( ! $post || 'elementor_library' !== $post->post_type ) {
 				return new WP_Error( 'not_found', __( 'Template not found.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'not_found', false, array( 'status' => 404 ) ) );
+			}
+			if ( self::elementor_refuses_edit( (int) $id ) ) {
+				return self::save_refused( __( 'Nothing on the template was changed.', 'vibe-ai' ) );
 			}
 			$update = array( 'ID' => $id );
 			if ( $title ) {

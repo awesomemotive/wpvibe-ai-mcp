@@ -35,11 +35,13 @@ class WPVibe_Theme_Backup {
 	const SWEEP_WAIT = 'wpvibe_theme_sweep_wait';
 	// On a large network the sites using a theme are read over several admin loads; the progress is kept here.
 	const SWEEP_SCAN = 'wpvibe_theme_sweep_scan';
-	// 1.24.0 kept plain zips here (#1651); they are sealed into DIR and the folder goes.
+	// 1.24.0 kept plain zips here (#1651). Nothing here is sealed or restored (#1770, John 11-25): whoever can write uploads
+	// could have planted it. It stays in its guarded folder; uninstall removes it.
 	const PLAIN_DIR = 'wpvibe-backups';
 	const KEY       = 'wpvibe_theme_backup_key';
 	const EXT       = '.zip.enc';
-	// Version 2 binds each archive to its name (#1682); version 1 (1.24.0, 1.24.1 release candidates) is still read.
+	// Version 2 binds each archive to its name (#1682). Version 1 (1.24.0, 1.24.1 release candidates) carries no name, so it
+	// would open under any name a restore picks: it is no longer read (#1794).
 	const MAGIC    = "WPVIBE-SEALED-2\n";
 	const MAGIC_V1 = "WPVIBE-SEALED-1\n";
 	// Version 3 is AES-256-GCM through OpenSSL, for hosts without the sodium extension: WordPress's PHP polyfill seals under
@@ -51,6 +53,9 @@ class WPVibe_Theme_Backup {
 	const CHUNK    = 65536;
 	// .kept archives (leftovers kept beside a complete backup) are pruned to the newest few per theme.
 	const KEPT = 3;
+	// An empty file beside an archive the sweep made from a leftover folder as the theme's backup, so a restore of it
+	// says so (#1704). Its name never matches an archive's, and it goes with its archive.
+	const LEFTOVER = '.leftover';
 	// libsodium's TAG_MESSAGE. WordPress's sodium_compat defines the PUSH, PULL, REKEY and FINAL tags but not this one, so a
 	// host without the sodium extension would fail every archive over one chunk.
 	const TAG_MESSAGE = 0;
@@ -132,7 +137,7 @@ class WPVibe_Theme_Backup {
 		// A zip can't hold a link faithfully, and the folder is deleted once archived: refuse rather than lose them.
 		if ( $has_link ) {
 			/* translators: %s: theme folder */
-			return self::error( 'backup_has_links', sprintf( __( 'The theme folder \'%s\' holds symbolic links, which a zip backup cannot keep, so no backup was made.', 'vibe-ai' ), $theme_dir ) );
+			return self::error( 'backup_has_links', sprintf( __( 'The theme folder \'%s\' holds symbolic links, which a zip backup cannot keep, so no backup was made.', 'vibe-ai' ), WPVibe_Draft_Theme::site_relative( $theme_dir ) ) );
 		}
 		if ( ! $files ) {
 			return '';
@@ -185,6 +190,7 @@ class WPVibe_Theme_Backup {
 			// Only in $keep's own folder: another site's archives are never pruned from here.
 			if ( $older !== $keep && dirname( $older ) === dirname( $keep ) ) {
 				wp_delete_file( $older );
+				wp_delete_file( $older . self::LEFTOVER );
 			}
 		}
 	}
@@ -226,18 +232,19 @@ class WPVibe_Theme_Backup {
 		foreach ( array( $live, $staging, $aside ) as $path ) {
 			if ( is_link( $path ) || ( file_exists( $path ) && ! is_dir( $path ) ) ) {
 				/* translators: %s: path */
-				return self::error( 'draft_conflict', sprintf( __( '\'%s\' is not a theme folder WPVibe can replace, so nothing was restored.', 'vibe-ai' ), $path ), 409 );
+				return self::error( 'draft_conflict', sprintf( __( '\'%s\' is not a theme folder WPVibe can replace, so nothing was restored.', 'vibe-ai' ), WPVibe_Draft_Theme::site_relative( $path ) ), 409 );
 			}
 		}
 		// What settle() could not put away (a site runs on it, or it holds links): never delete it.
 		$left = self::files( $aside );
 		if ( null === $left || $left ) {
 			/* translators: 1: folder, 2: theme folder */
-			return self::error( 'draft_conflict', sprintf( __( 'A previous restore left the theme at \'%1$s\', and WPVibe could not keep it as a backup (a site may use it as its theme, or it holds symbolic links), so nothing was restored. Rename it to \'%2$s\' with SFTP or the host file manager (remove the folder there first if it holds the wrong version), then retry.', 'vibe-ai' ), $aside, $live ), 409 );
+			return self::error( 'draft_conflict', sprintf( __( 'A previous restore left the theme at \'%1$s\', and WPVibe could not keep it as a backup (a site may use it as its theme, or it holds symbolic links), so nothing was restored. Rename it to \'%2$s\' with SFTP or the host file manager (remove the folder there first if it holds the wrong version), then retry.', 'vibe-ai' ), WPVibe_Draft_Theme::site_relative( $aside ), WPVibe_Draft_Theme::site_relative( $live ) ), 409 );
 		}
 		self::remove( $staging );
 		self::remove( $aside );
 		$taken     = self::taken_at( $zip );
+		$leftover  = file_exists( $zip . self::LEFTOVER );
 		$extracted = self::extract( $zip, $staging );
 		if ( is_wp_error( $extracted ) ) {
 			self::remove( $staging );
@@ -270,12 +277,18 @@ class WPVibe_Theme_Backup {
 				return self::error( 'filesystem', __( 'Could not put the restored theme in place; the current theme was left as it was.', 'vibe-ai' ) );
 			}
 			/* translators: 1: folder the current theme is in, 2: theme folder, 3: theme slug */
-			$message = sprintf( __( 'RESTORE FAILED: the current theme is at \'%1$s\'. WPVibe moves it back to \'%2$s\' the next time an administrator opens wp-admin, or before the next "theme restore-backup %3$s"; to bring the site back now, rename it with SFTP or the host file manager.', 'vibe-ai' ), $aside, $live, $slug );
+			$message = sprintf( __( 'RESTORE FAILED: the current theme is at \'%1$s\'. WPVibe moves it back to \'%2$s\' the next time an administrator opens wp-admin, or before the next "theme restore-backup %3$s"; to bring the site back now, rename it with SFTP or the host file manager.', 'vibe-ai' ), WPVibe_Draft_Theme::site_relative( $aside ), WPVibe_Draft_Theme::site_relative( $live ), $slug );
 			// Not moved back, the archive is the current theme's only other copy: keep it, under a name latest() never
 			// picks, so a retry still restores the backup it was asked for and never prunes that one.
 			if ( $archived ) {
-				$kept = substr( $archived, 0, -strlen( self::EXT ) ) . '.kept' . self::EXT;
-				if ( self::move( $archived, $kept ) ) {
+				// Sealed again under the .kept name, so renamed back it no longer opens (#1794). If that fails, renamed as
+				// before: a retry still never picks it.
+				$kept = self::as_kept( $archived );
+				if ( '' === $kept ) {
+					$kept = substr( $archived, 0, -strlen( self::EXT ) ) . '.kept' . self::EXT;
+					$kept = self::move( $archived, $kept ) ? $kept : '';
+				}
+				if ( '' !== $kept ) {
 					self::swap_note_archive( $kept );
 					self::prune_kept( $slug, dirname( $kept ) );
 				}
@@ -299,6 +312,11 @@ class WPVibe_Theme_Backup {
 			'url'          => home_url( '/' ),
 			'admin_url'    => home_url( '/' ),
 		) );
+		if ( $leftover ) {
+			// The sweep kept a leftover folder as the theme's only backup (#1704): undoable, and the answer says what it was.
+			/* translators: 1: theme slug, 2: when the folder was archived (UTC) */
+			return sprintf( __( 'Restored the theme \'%1$s\' from a leftover WPVibe folder of it, archived %2$s UTC: a publish, restore or delete stopped part way and left it, so it is not a backup a publish made and may be incomplete. The version it replaced is now the backup, so running "theme restore-backup %1$s" again undoes this.', 'vibe-ai' ), $slug, $taken );
+		}
 		/* translators: 1: theme slug, 2: when the backup was taken (UTC) */
 		return sprintf( __( 'Restored the theme \'%1$s\' from its backup taken %2$s UTC. The version it replaced is now the backup, so running "theme restore-backup %1$s" again undoes this.', 'vibe-ai' ), $slug, $taken );
 	}
@@ -578,8 +596,9 @@ class WPVibe_Theme_Backup {
 	 * holds the draft lock.
 	 *
 	 * A leftover is decided by its name and place, so it is never just deleted: it is archived first. When the theme
-	 * already has a backup, the leftover's archive is kept under a name a restore never picks (.kept) and no prune
-	 * removes: a partial folder (a delete that stopped part way) must never replace a complete backup (#1691 review).
+	 * already has a backup, the leftover's archive is kept under a name a restore never picks (.kept), so a partial
+	 * folder (a delete that stopped part way) never replaces a complete backup (#1691 review). The newest KEPT .kept
+	 * archives of a theme are kept; an older one goes when a newer one is added (prune_kept()).
 	 * On multisite these archives go to the main site's uploads, where a restore from any site looks too.
 	 *
 	 * @param string|null $only      Only this theme's leftovers (a publish or restore about to run on it); null for all.
@@ -631,9 +650,13 @@ class WPVibe_Theme_Backup {
 					if ( self::matches_an_archive( $path, $slug ) ) {
 						return '';
 					}
-					$file = self::archive( $path, $slug, false, $had || self::latest( $slug ) );
+					$as_kept = $had || self::latest( $slug );
+					$file    = self::archive( $path, $slug, false, $as_kept );
 					if ( is_string( $file ) && '' !== $file ) {
 						self::prune_kept( $slug, dirname( $file ) );
+						if ( ! $as_kept ) {
+							self::fs()->put_contents( $file . self::LEFTOVER, '', 0644 );
+						}
 					}
 					return $file;
 				} );
@@ -875,59 +898,10 @@ class WPVibe_Theme_Backup {
 	}
 
 	/**
-	 * Seal the plain zips 1.24.0 left under uploads/wpvibe-backups (#1651), then drop that folder. Runs in wp-admin,
-	 * cron and WP-CLI, and before any archive lookup, so a restore finds them; a zip that can't be sealed stays.
-	 */
-	public static function migrate_plain( $any_request = false ) {
-		if ( ! $any_request && ( ! is_admin() || wp_doing_ajax() ) && ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
-			return;
-		}
-		$uploads = wp_upload_dir( null, false );
-		$old     = empty( $uploads['basedir'] ) ? '' : rtrim( $uploads['basedir'], '/\\' ) . '/' . self::PLAIN_DIR;
-		if ( ! $old || ! is_dir( $old ) || is_link( $old ) || get_transient( self::MIGRATED . '_plain_retry' ) ) {
-			return;
-		}
-		// Set before the work: without the sodium extension sealing is slow, so a request that dies mid-way waits an hour
-		// before the next try, which carries on where it stopped (a sealed zip has left the old folder).
-		set_transient( self::MIGRATED . '_plain_retry', 1, HOUR_IN_SECONDS );
-		// Under the draft lock, which publish and restore hold, so no other request is writing an archive meanwhile.
-		$done = WPVibe_Draft_Lock::run( function () use ( $old ) {
-			$dir = self::dir();
-			if ( is_wp_error( $dir ) ) {
-				return false;
-			}
-			// A .part is only ever a write that died: nothing else writes one while the lock is held.
-			foreach ( (array) glob( $dir . '/*.part-*' ) as $stale ) {
-				wp_delete_file( $stale );
-			}
-			foreach ( (array) glob( $old . '/*.zip' ) as $zip ) {
-				if ( ! preg_match( '/-\d{8}-\d{6}-[a-f0-9]{12}(\.kept)?\.zip$/', basename( $zip ) ) ) {
-					continue;
-				}
-				$dest = $dir . '/' . substr( basename( $zip ), 0, -4 ) . self::EXT;
-				$part = $dest . '.part-' . bin2hex( random_bytes( 6 ) );
-				if ( ! self::seal( $zip, $part, self::bound_to( $dest ) ) || ! self::move( $part, $dest, true ) ) {
-					wp_delete_file( $part );
-					return false;
-				}
-				wp_delete_file( $zip );
-			}
-			// Only WPVibe's own guard files go: anything else in the folder keeps it, and the migration tries again later.
-			wp_delete_file( $old . '/index.php' );
-			wp_delete_file( $old . '/.htaccess' );
-			return self::fs()->rmdir( $old );
-		} );
-		if ( true === $done ) {
-			delete_transient( self::MIGRATED . '_plain_retry' );
-		}
-	}
-
-	/**
 	 * The theme's archives, newest first: this site's, or, on another site of a network that has none, the main site's
 	 * (where the sweep keeps the network's leftovers).
 	 */
 	private static function archives( $slug ) {
-		self::migrate_plain( true );
 		$out = array();
 		foreach ( array_filter( array( self::archive_dir(), self::main_archive_dir() ) ) as $dir ) {
 			foreach ( (array) glob( $dir . '/*' . self::EXT ) as $file ) {
@@ -972,6 +946,7 @@ class WPVibe_Theme_Backup {
 	public static function discard( $file ) {
 		if ( $file && self::is_archive_file( $file ) ) {
 			wp_delete_file( $file );
+			wp_delete_file( $file . self::LEFTOVER );
 		}
 	}
 
@@ -980,6 +955,23 @@ class WPVibe_Theme_Backup {
 		return is_string( $file ) && ! is_link( $file ) && is_file( $file )
 			&& preg_match( '/^[^\/\\\\]+-\d{8}-\d{6}-[a-f0-9]{12}(\.kept)?\.zip\.enc$/', basename( $file ) )
 			&& self::DIR === basename( (string) realpath( dirname( $file ) ) );
+	}
+
+	/** Seal an archive of this site's again under its .kept name and remove it; '' when that failed, leaving it untouched. */
+	private static function as_kept( $archived ) {
+		$kept  = substr( $archived, 0, -strlen( self::EXT ) ) . '.kept' . self::EXT;
+		$plain = self::temp_zip( dirname( $archived ) );
+		$part  = $kept . '.part-' . bin2hex( random_bytes( 6 ) );
+		$ok    = self::privately( function () use ( $archived, $plain ) {
+			return self::unseal( $archived, $plain );
+		} ) && self::seal( $plain, $part, self::bound_to( $kept ) ) && self::move( $part, $kept );
+		wp_delete_file( $plain );
+		if ( ! $ok ) {
+			wp_delete_file( $part );
+			return '';
+		}
+		wp_delete_file( $archived );
+		return $kept;
 	}
 
 	/** Unseal an archive to a private temporary zip, then unpack it into a new folder. */
@@ -996,9 +988,28 @@ class WPVibe_Theme_Backup {
 				: self::unseal( $sealed, $plain );
 		} )
 			? self::extract_zip( $plain, $dest )
-			: self::error( 'restore_failed', __( 'Could not unlock the theme backup archive: it is damaged, or the key WPVibe keeps for it in the database is gone.', 'vibe-ai' ) );
+			: self::error(
+				'restore_failed',
+				self::unreadable_here( $sealed )
+					? __( "Could not unlock the theme backup archive: it is in a format this server can't read (AES-256-GCM), because PHP's openssl_decrypt or hash_hkdf is turned off here. It needs them to be restored.", 'vibe-ai' )
+					: __( 'Could not unlock the theme backup archive: it is damaged, or the key WPVibe keeps for it in the database is gone.', 'vibe-ai' )
+			);
 		wp_delete_file( $plain );
 		return $done;
+	}
+
+	/** A version 3 archive on a server without the functions that decrypt it: the archive is fine, this server can't read it (#1813). */
+	private static function unreadable_here( $sealed ) {
+		if ( function_exists( 'openssl_decrypt' ) && function_exists( 'hash_hkdf' ) ) {
+			return false;
+		}
+		$in = @fopen( $sealed, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- reads the header only; a failure returns false.
+		if ( ! $in ) {
+			return false;
+		}
+		$magic = (string) fread( $in, strlen( self::MAGIC_V3 ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- reads the header only.
+		fclose( $in ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- reads the header only.
+		return self::MAGIC_V3 === $magic;
 	}
 
 	/**
@@ -1047,9 +1058,12 @@ class WPVibe_Theme_Backup {
 		}
 	}
 
-	/** What a sealed archive is bound to: its own name, which carries the theme and when it was taken (#1682). */
+	/**
+	 * What a sealed archive is bound to: its own name, which carries the theme and when it was taken (#1682), and whether it
+	 * is a .kept leftover, so one renamed to a backup's name no longer opens (#1794).
+	 */
 	private static function bound_to( $file ) {
-		return 'wpvibe-theme-backup:' . preg_replace( '/(\.kept)?\.zip\.enc$/', '', basename( $file ) );
+		return 'wpvibe-theme-backup:' . preg_replace( '/\.zip\.enc$/', '', basename( $file ) );
 	}
 
 	/** The key archives are sealed with, created on first use; never replaced, since archives sealed with it would be lost. */
@@ -1173,8 +1187,8 @@ class WPVibe_Theme_Backup {
 
 	/**
 	 * Decrypt a sealed archive; false when the key is gone, it was sealed under another name (renamed from another theme,
-	 * or an older one put in a newer one's place, #1682), or any chunk fails to authenticate. Archives 1.24.0 sealed carry
-	 * no name and are read as they were written.
+	 * or an older one put in a newer one's place, #1682), it is version 1 (which carries no name, #1794), or any chunk fails
+	 * to authenticate.
 	 */
 	private static function unseal( $src, $dest, $bound = null ) {
 		$bound = null === $bound ? self::bound_to( $src ) : $bound;
@@ -1186,10 +1200,9 @@ class WPVibe_Theme_Backup {
 			try {
 				$head  = (string) fread( $in, strlen( self::MAGIC ) + SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_HEADERBYTES ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- chunked decryption needs a handle.
 				$magic = substr( $head, 0, strlen( self::MAGIC ) );
-				$bound = self::MAGIC_V1 === $magic ? '' : $bound;
 				if ( self::MAGIC_V3 === $magic ) {
 					$ok = strlen( $head ) === strlen( self::MAGIC ) + self::GCM_SALT && self::unseal_gcm( $in, $out, $key, substr( $head, strlen( self::MAGIC ) ), $bound );
-				} elseif ( in_array( $magic, array( self::MAGIC, self::MAGIC_V1 ), true ) && strlen( $head ) === strlen( self::MAGIC ) + SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_HEADERBYTES ) {
+				} elseif ( self::MAGIC === $magic && strlen( $head ) === strlen( self::MAGIC ) + SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_HEADERBYTES ) {
 					$state = sodium_crypto_secretstream_xchacha20poly1305_init_pull( substr( $head, strlen( self::MAGIC ) ), $key );
 					$ok    = true;
 					$final = false;

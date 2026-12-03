@@ -16,11 +16,16 @@ class WPVibe_Draft_Activation_Guard {
 
 	const NOTICE_TRANSIENT = 'wpvibe_draft_activation_';
 
+	/** The drafts the last themes_for_js() call listed. On themes.php it runs before the admin header. */
+	private static $listed_drafts = array();
+
 	public static function register() {
 		add_filter( 'wp_prepare_themes_for_js', array( __CLASS__, 'themes_for_js' ) );
 		add_filter( 'theme_action_links', array( __CLASS__, 'theme_action_links' ), 10, 2 );
 		add_action( 'switch_theme', array( __CLASS__, 'on_switch_theme' ), 10, 3 );
 		add_action( 'admin_notices', array( __CLASS__, 'admin_notice' ) );
+		add_action( 'admin_head-themes.php', array( __CLASS__, 'themes_screen_style' ) );
+		add_action( 'admin_notices', array( __CLASS__, 'themes_screen_notice' ) );
 	}
 
 	/** The registered draft, or any '<source>-wpvibe-draft' folder, as the WP-CLI guard decides. */
@@ -35,11 +40,13 @@ class WPVibe_Draft_Activation_Guard {
 	 * leads with what it is and how to see or publish it, since the switch-back notice is never reached from here (#1368).
 	 */
 	public static function themes_for_js( $themes ) {
-		$note = esc_html__( 'This is a WPVibe working copy. To see it, ask your AI for a preview link; to put it live, ask your AI to publish the draft theme.', 'vibe-ai' );
+		$note                = esc_html__( 'This is a WPVibe working copy. To see it, ask your AI for a preview link; to put it live, ask your AI to publish the draft theme.', 'vibe-ai' );
+		self::$listed_drafts = array();
 		foreach ( (array) $themes as $slug => $theme ) {
 			if ( ! is_array( $theme ) || ! self::is_draft( $theme['id'] ?? $slug ) ) {
 				continue;
 			}
+			self::$listed_drafts[] = (string) ( $theme['id'] ?? $slug );
 			if ( isset( $theme['actions'] ) && is_array( $theme['actions'] ) ) {
 				unset( $themes[ $slug ]['actions']['activate'], $themes[ $slug ]['actions']['customize'] );
 			}
@@ -48,6 +55,35 @@ class WPVibe_Draft_Activation_Guard {
 			$themes[ $slug ]['description'] = '' === $own ? $note : $note . ' ' . $own;
 		}
 		return $themes;
+	}
+
+	/**
+	 * Themes screen with a draft listed (#1718). Core's card (tmpl-theme and the no-JS card) and overlay
+	 * (tmpl-theme-single) templates draw `a.activate` and `a.load-customize` without checking the actions removed above,
+	 * so a draft's render with href="" and lead nowhere. Hide every such empty link: one with no URL never works.
+	 */
+	public static function themes_screen_style() {
+		if ( self::$listed_drafts ) {
+			echo '<style>.themes-php .theme-actions a.activate[href=""], .themes-php .theme-actions a.load-customize[href=""] { display: none; }</style>';
+		}
+	}
+
+	/** The grid shows no description, so one notice above it names the drafts and says what to do instead. */
+	public static function themes_screen_notice() {
+		if ( 'themes.php' !== ( $GLOBALS['pagenow'] ?? '' ) || ! self::$listed_drafts ) {
+			return;
+		}
+		$text = sprintf(
+			/* translators: %s: quoted draft theme folders, comma-separated */
+			_n(
+				'%s is a WPVibe working copy, not a theme to activate or preview here. To see it, ask your AI for a preview link; to put it live, ask your AI to publish the draft theme.',
+				'%s are WPVibe working copies, not themes to activate or preview here. To see one, ask your AI for a preview link; to put it live, ask your AI to publish the draft theme.',
+				count( self::$listed_drafts ),
+				'vibe-ai'
+			),
+			'"' . implode( '", "', self::$listed_drafts ) . '"'
+		);
+		echo '<div class="notice notice-info"><p>' . esc_html( $text ) . '</p></div>';
 	}
 
 	/** WP_Themes_List_Table's links (core no longer renders that table, but plugins and older admin screens can). */

@@ -12,6 +12,8 @@ trait WPVibe_CLI_Db {
 	private $db_query_reconnect_retries = null;
 	/** Set true when replace_in_value hits a __PHP_Incomplete_Class; the row is skipped. */
 	private $sr_incomplete = false;
+	/** Objects replace_in_value has walked in this value, by spl_object_id(), held so no id is reused mid-walk (#1867). */
+	private $sr_walked = array();
 	/** Set true when replace_in_value meets JSON text with a secret field it cannot rewrite exactly; the row is skipped, unreported. */
 	private $sr_secret_text = false;
 	/** The column naming each row of the table being rewritten (option_name, meta_key), or null. */
@@ -306,23 +308,38 @@ trait WPVibe_CLI_Db {
 	}
 
 
-	/** A `;` with SQL after it outside quoted literals; any doubt about where a literal ends (sql_mode, charset, comments, no closing quote) counts too. */
+	/**
+	 * A `;` with SQL after it outside quoted literals; any doubt about where a literal ends (sql_mode, charset, comments, no
+	 * closing quote) counts too. Returns false, or why it refuses, so the message names the cause (#1675):
+	 * - 'statement': every reading of the literals finds SQL after the `;` (or a literal never closes);
+	 * - 'comment': every reading refuses, and the statement passes once a trailing comment with no quote in it is removed;
+	 * - 'charset': a charset could merge a non-ASCII byte with the backslash or backtick after it;
+	 * - 'quoting': only some readings refuse, because a backslash before a quote reads differently per sql_mode.
+	 */
 	private function sql_has_second_statement( $sql ) {
 		if ( ! preg_match( '/;\s*\S/', $sql ) ) {
 			return false;
 		}
-		// GBK, Big5 and SJIS can read a high byte plus a following backslash or backtick as one character.
-		if ( preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) ) {
-			return true;
-		}
-		foreach ( array( '\'"', '\'', '' ) as $backslash_quotes ) {
+		$refused = 0;
+		$modes   = array( '\'"', '\'', '' );
+		foreach ( $modes as $backslash_quotes ) {
 			$masked = $this->mask_sql_literals( $sql, $backslash_quotes );
 			// Outside literals only plain SQL may remain: anything else can open a comment or a quoting form the mask does not know ([ident], $$body$$).
 			if ( null === $masked || preg_match( '#;\s*\S|--|/\*|[^A-Za-z0-9_\s,.()=<>!+\-*/%&|^~:@?;]#', $masked ) ) {
-				return true;
+				++$refused;
 			}
 		}
-		return false;
+		if ( count( $modes ) === $refused ) {
+			// A comment that holds a quote can hide where a string ends, so only a quote-free trailing comment is named as the
+			// cause, and only when the statement passes without it: exactly the rewrite the message asks for.
+			$stripped = preg_replace( '#\s*(?:(?:--|\#)[^\n\'"`]*|/\*[^\'"`]*?\*/)\s*$#', '', $sql );
+			return ( null !== $stripped && $stripped !== $sql && false === $this->sql_has_second_statement( $stripped ) ) ? 'comment' : 'statement';
+		}
+		// GBK, Big5 and SJIS can read a high byte plus a following backslash or backtick as one character.
+		if ( preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) ) {
+			return 'charset';
+		}
+		return $refused > 0 ? 'quoting' : false;
 	}
 
 	/** Quoted literals replaced with `?`, once per quote char in $backslash_quotes honouring backslash escapes; null on an unterminated literal. */
@@ -371,7 +388,19 @@ trait WPVibe_CLI_Db {
 		$sql = str_replace( '{prefix}', $wpdb->prefix, $sql );
 
 		// One statement at a time (a trailing semicolon is fine).
-		if ( $this->sql_has_second_statement( $sql ) ) {
+		$second = $this->sql_has_second_statement( $sql );
+		// The SQL here is what runs, after a db query "..." wrapper's own escapes are read; those escapes are never the problem.
+		$after = __( ' This is about the SQL itself: the \\" escapes of a db query "..." wrapper are fine.', 'vibe-ai' );
+		if ( 'quoting' === $second ) {
+			return $this->error_result( __( "Not run: WPVibe can't tell where this statement's strings end, so it can't rule out a second statement inside them. A backslash before a quote mark reads differently depending on the server's sql_mode. Use single-quoted strings, write a quote inside one as two single quotes ('') with no backslash, and write a backslash that ends a string as two (\\\\).", 'vibe-ai' ) . $after );
+		}
+		if ( 'charset' === $second ) {
+			return $this->error_result( __( "Not run: WPVibe can't tell where this statement's strings end, so it can't rule out a second statement inside them. A non-ASCII character sits right before a backslash or backtick, and some database character sets read the two as one character. Rewrite the value so no backslash or backtick follows a non-ASCII character: write a line break as a real line break instead of \\n, for example.", 'vibe-ai' ) . $after );
+		}
+		if ( 'comment' === $second ) {
+			return $this->error_result( __( 'Not run: this statement has a semicolon and ends in a comment (--, # or /* */), which could hide a second statement. Remove the comment and run it again.', 'vibe-ai' ) );
+		}
+		if ( $second ) {
 			return $this->error_result( __( 'Multiple SQL statements are not allowed. Run one statement at a time.', 'vibe-ai' ) );
 		}
 
@@ -477,12 +506,16 @@ trait WPVibe_CLI_Db {
 				 * read-only transaction wherever the server supports one.
 				 */
 				$this->db_query_read_timeout( 30 );
-				$results = $this->db_query_call( 'get_results', $read, ARRAY_A );
-				$error   = $wpdb->last_error;
-				if ( $read_only ) {
-					$this->db_query_end_read_only();
+				// Also when MYSQLI_REPORT_INDEX's code-0 notice is rethrown: neither may outlive the statement (#1398).
+				try {
+					$results = $this->db_query_call( 'get_results', $read, ARRAY_A );
+					$error   = $wpdb->last_error;
+				} finally {
+					if ( $read_only ) {
+						$this->db_query_end_read_only();
+					}
+					$this->db_query_read_timeout( 0 );
 				}
-				$this->db_query_read_timeout( 0 );
 				if ( $error && $read_only && false !== stripos( $error, 'READ ONLY transaction' ) ) {
 					return $this->db_query_hold( $positional, $keyword );
 				}
@@ -500,7 +533,7 @@ trait WPVibe_CLI_Db {
 				if ( $masked ) {
 					$output['masked'] = sprintf(
 						/* translators: %d: number of values masked */
-						_n( '%d value is shown as [wpvibe-masked: ...]: it is a password, key, salt, token or other credential (or an option with one inside), which db query does not return. Read an option with `option get <name>` to see its other fields; never write the placeholder back.', '%d values are shown as [wpvibe-masked: ...]: each is a password, key, salt, token or other credential (or an option with one inside), which db query does not return. Read an option with `option get <name>` to see its other fields; never write the placeholders back.', $masked, 'vibe-ai' ),
+						_n( '%d value is shown as [wpvibe-masked: ...]: it is a password, key, salt, token or other credential (or an option with one inside), which db query does not return. Read an option with `option get <name>` to see its other fields, or post meta with `post meta get`; never write the placeholder back.', '%d values are shown as [wpvibe-masked: ...]: each is a password, key, salt, token or other credential (or an option with one inside), which db query does not return. Read an option with `option get <name>` to see its other fields, or post meta with `post meta get`; never write the placeholders back.', $masked, 'vibe-ai' ),
 						$masked
 					);
 				}
@@ -580,14 +613,144 @@ trait WPVibe_CLI_Db {
 	/**
 	 * Which kind of table $name is when its rows hold secrets: options and sitemeta (keys, salts, passwords inside
 	 * settings), usermeta (session tokens, application passwords, 2FA secrets), users (password hashes, reset keys),
-	 * api_keys (WooCommerce REST keys); null for any other table.
+	 * api_keys (WooCommerce REST keys); 'unknown' when the lookup for another install's table failed; null for any
+	 * other table.
 	 */
 	private function secret_table_kind( $name ) {
 		$key = $this->protected_table_key( $name );
 		if ( in_array( $key, array( 'options', 'sitemeta', 'usermeta', 'users' ), true ) ) {
 			return $key;
 		}
-		return preg_match( '/woocommerce_api_keys$/i', (string) $name ) ? 'api_keys' : null;
+		return preg_match( '/woocommerce_api_keys$/i', (string) $name ) ? 'api_keys' : $this->other_install_secret_kind( $name );
+	}
+
+	/**
+	 * Whether $name is a WordPress post meta table: a table prefix, a multisite site's number, then postmeta (#1746). A
+	 * bare `postmeta` (an alias, a CTE) is not one.
+	 */
+	private function is_post_meta_table( $name ) {
+		global $wpdb;
+		$prefixes = array_unique( array_filter( array( (string) $wpdb->prefix, isset( $wpdb->base_prefix ) ? (string) $wpdb->base_prefix : '', 'wp_' ), 'strlen' ) );
+		foreach ( $prefixes as $prefix ) {
+			if ( preg_match( '/^' . preg_quote( $prefix, '/' ) . '(?:\d+_)?postmeta$/i', (string) $name ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The kind of a plugin table that keeps a secret in a plain column (#1745), or null. Only db query's read masks
+	 * these: writes and their approvals treat them as before.
+	 */
+	private function plugin_secret_table_kind( $name ) {
+		foreach ( self::$plugin_secret_tables as $kind => $table ) {
+			if ( preg_match( '/' . $table['suffix'] . '$/i', (string) $name ) ) {
+				return $kind;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Plugin tables that keep a secret in a plain column (#1745), by name suffix: the columns the masked copy needs, and
+	 * the column masked (on every row, or where the row's name column looks like a secret's name).
+	 */
+	private static $plugin_secret_tables = array(
+		'wfconfig'       => array( 'suffix' => 'wfconfig', 'needs' => array( 'name', 'val' ), 'mask' => 'val', 'name' => 'name' ),
+		'wc_webhooks'    => array( 'suffix' => 'wc_webhooks', 'needs' => array( 'secret' ), 'mask' => 'secret', 'name' => null ),
+		'payment_tokens' => array( 'suffix' => 'woocommerce_payment_tokens', 'needs' => array( 'token' ), 'mask' => 'token', 'name' => null ),
+	);
+
+	/** The columns that make a table core's table of that kind, whatever its prefix. */
+	private static $secret_table_shapes = array(
+		'options'  => array( 'option_name', 'option_value' ),
+		'sitemeta' => array( 'site_id', 'meta_key', 'meta_value' ),
+		'usermeta' => array( 'user_id', 'meta_key', 'meta_value' ),
+		'users'    => array( 'user_login', 'user_pass', 'user_activation_key' ),
+	);
+
+	/**
+	 * What other_install_secret_kind found for each name in this command.
+	 *
+	 * @var array<string, string|null>
+	 */
+	private $other_install_kinds = array();
+
+	/**
+	 * On a single site, the kind of a table in this database that another install left (wp2_options, wp2_users), told
+	 * from a plugin table with the same suffix by its columns. Null when $name is no such table; 'unknown' when the
+	 * lookup failed, so the read is refused instead of running raw.
+	 */
+	private function other_install_secret_kind( $name ) {
+		global $wpdb;
+		$name = (string) $name;
+		if ( is_multisite() || ! preg_match( '/(usermeta|sitemeta|options|users)$/i', $name, $m ) ) {
+			return null;
+		}
+		// Keyed as typed: with lower_case_table_names=0, WP2_USERS and wp2_users are two tables.
+		if ( array_key_exists( $name, $this->other_install_kinds ) ) {
+			return $this->other_install_kinds[ $name ];
+		}
+		$kind             = strtolower( $m[1] );
+		$found            = 'unknown';
+		$suppress         = $wpdb->suppress_errors( true );
+		$wpdb->last_error = '';
+		try {
+			$tables = $this->db_query_call( 'get_col', 'SHOW TABLES' );
+			// A WordPress database always has tables: an empty list means the lookup didn't really run.
+			if ( '' === (string) $wpdb->last_error && is_array( $tables ) && $tables ) {
+				$found = null;
+				if ( in_array( strtolower( $name ), array_map( 'strtolower', $tables ), true ) ) {
+					$columns = $this->db_query_call( 'get_col', 'SHOW COLUMNS FROM ' . $this->esc_sql_ident( $name ) );
+					if ( '' !== (string) $wpdb->last_error || ! is_array( $columns ) ) {
+						$found = 'unknown';
+					} elseif ( ! array_diff( self::$secret_table_shapes[ $kind ], array_map( 'strtolower', $columns ) ) ) {
+						$found = $kind;
+					}
+				}
+			}
+		} catch ( mysqli_sql_exception $e ) {
+			$found = 'unknown'; // MYSQLI_REPORT_INDEX's code-0 notice, which db_query_call rethrows.
+		}
+		$wpdb->suppress_errors( $suppress );
+		$wpdb->last_error = '';
+		$this->other_install_kinds[ $name ] = $found;
+		return $found;
+	}
+
+	/**
+	 * The kind of the table at $tokens[$i] when it is written `db.table`, db is another database this connection can see,
+	 * and the table there has a core secret table's columns (#1776): SHOW TABLES sees only this database. 'unknown' when
+	 * that cannot be read, so the read is refused instead of running raw. Null for anything else, a column qualifier
+	 * (`t.options`) included.
+	 */
+	private function other_schema_secret_kind( $tokens, $i ) {
+		global $wpdb;
+		$name = (string) $tokens[ $i ][1];
+		$prev = isset( $tokens[ $i - 1 ] ) ? $tokens[ $i - 1 ] : null;
+		$db   = isset( $tokens[ $i - 2 ] ) ? $tokens[ $i - 2 ] : null;
+		$next = isset( $tokens[ $i + 1 ] ) ? $tokens[ $i + 1 ] : null;
+		if ( null === $prev || null === $db || 'p' !== $prev[0] || '.' !== $prev[1] || in_array( $db[0], array( 'p', 'v' ), true )
+			|| ( null !== $next && 'p' === $next[0] && '.' === $next[1] ) || ! preg_match( '/(usermeta|sitemeta|options|users)$/i', $name, $m )
+			|| ( ( function_exists( 'mb_strtolower' ) || ! preg_match( '/[\x80-\xFF]/', (string) $db[1] ) ) && ! $this->sql_names_other_schema( array( function_exists( 'mb_strtolower' ) ? mb_strtolower( (string) $db[1], 'UTF-8' ) : strtolower( (string) $db[1] ) ) ) ) ) {
+			return null;
+		}
+		$kind             = strtolower( $m[1] );
+		$found            = 'unknown';
+		$suppress         = $wpdb->suppress_errors( true );
+		$wpdb->last_error = '';
+		try {
+			$columns = $this->db_query_call( 'get_col', 'SHOW COLUMNS FROM ' . $this->esc_sql_ident( $db[1] ) . '.' . $this->esc_sql_ident( $name ) );
+			if ( '' === (string) $wpdb->last_error && is_array( $columns ) && $columns ) {
+				$found = array_diff( self::$secret_table_shapes[ $kind ], array_map( 'strtolower', $columns ) ) ? null : $kind;
+			}
+		} catch ( mysqli_sql_exception $e ) {
+			$found = 'unknown'; // MYSQLI_REPORT_INDEX's code-0 notice, which db_query_call rethrows.
+		}
+		$wpdb->suppress_errors( $suppress );
+		$wpdb->last_error = '';
+		return $found;
 	}
 
 	/**
@@ -613,7 +776,7 @@ trait WPVibe_CLI_Db {
 		}
 		// Where a literal ends depends on the server's sql_mode (backslash escapes) or, after a high byte, on the
 		// connection's character set: the rewrite runs only when every reading puts the tables in the same place.
-		if ( $refs[0] !== $refs[1] || ( preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) && preg_match( '/options|sitemeta|usermeta|users|api_keys/i', $sql ) ) ) {
+		if ( $refs[0] !== $refs[1] || ( preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) && preg_match( '/options|sitemeta|usermeta|users|api_keys|wfconfig|wc_webhooks|payment_tokens|postmeta/i', $sql ) ) ) {
 			return array( 'refuse' => $this->secret_read_refusal() );
 		}
 		$refs = $refs[0];
@@ -641,7 +804,7 @@ trait WPVibe_CLI_Db {
 		$this->secret_scan_degraded = false;
 		for ( $i = count( $refs ) - 1; $i >= 0; $i-- ) {
 			$ref = $refs[ $i ];
-			$key = strtolower( $ref['name'] );
+			$key = $ref['name']; // As typed: with lower_case_table_names=0, X_USERS and x_users are two tables.
 			if ( ! isset( $derived[ $key ] ) ) {
 				$derived[ $key ] = $this->secret_safe_derived_table( $ref['name'], $ref['kind'] );
 			}
@@ -668,6 +831,15 @@ trait WPVibe_CLI_Db {
 			}
 			$kind = $this->secret_table_kind( $t[1] );
 			if ( null === $kind ) {
+				$kind = $this->plugin_secret_table_kind( $t[1] );
+			}
+			if ( null === $kind && $this->is_post_meta_table( $t[1] ) ) {
+				$kind = 'postmeta'; // Read path only (#1746): writes and their approvals treat it as before.
+			}
+			if ( null === $kind ) {
+				$kind = $this->other_schema_secret_kind( $tokens, $i );
+			}
+			if ( null === $kind ) {
 				continue;
 			}
 			$prev = isset( $tokens[ $i - 1 ] ) ? $tokens[ $i - 1 ] : null;
@@ -681,6 +853,9 @@ trait WPVibe_CLI_Db {
 			}
 			if ( $dot_after ) {
 				continue;
+			}
+			if ( 'unknown' === $kind ) {
+				return 'uncertain';
 			}
 			// An alias follows only across whitespace and comments: `wp_options, wp_posts` is a list (the lexer drops the comma).
 			$next  = isset( $tokens[ $i + 1 ] ) ? $tokens[ $i + 1 ] : null;
@@ -775,18 +950,27 @@ trait WPVibe_CLI_Db {
 			'options'  => array( 'option_name', 'option_value' ),
 			'sitemeta' => array( 'meta_key', 'meta_value' ),
 			'usermeta' => array( 'meta_key', 'meta_value' ),
+			'postmeta' => array( 'meta_key', 'meta_value' ),
 			'users'    => array( 'user_pass', 'user_activation_key' ),
 		);
 		$core  = array(
 			'options'  => array( 'option_id', 'option_name', 'option_value', 'autoload' ),
 			'sitemeta' => array( 'meta_id', 'site_id', 'meta_key', 'meta_value' ),
 			'usermeta' => array( 'umeta_id', 'user_id', 'meta_key', 'meta_value' ),
+			'postmeta' => array( 'meta_id', 'post_id', 'meta_key', 'meta_value' ),
 			'users'    => array( 'ID', 'user_login', 'user_pass', 'user_nicename', 'user_email', 'user_url', 'user_registered', 'user_activation_key', 'user_status', 'display_name' ),
 		);
 		$wpdb->last_error = '';
 		$columns = $this->db_query_call( 'get_col', 'SHOW COLUMNS FROM ' . $this->esc_sql_ident( $table ) );
 		// The live column list keeps SELECT * and any added column working; core's list when it cannot be read.
 		$lower = is_array( $columns ) ? array_map( 'strtolower', $columns ) : array();
+		if ( isset( self::$plugin_secret_tables[ $kind ] ) ) {
+			// A plugin's table has no core column list to fall back on: refused rather than read unmasked.
+			$plugin           = self::$plugin_secret_tables[ $kind ];
+			$failed           = '' !== (string) $wpdb->last_error || array_diff( $plugin['needs'], $lower );
+			$wpdb->last_error = '';
+			return $failed ? null : $this->plugin_secret_derived_table( $table, $columns, $plugin );
+		}
 		if ( '' !== (string) $wpdb->last_error || array_diff( $needs[ $kind ], $lower ) ) {
 			$columns = $core[ $kind ];
 			if ( 'users' === $kind && is_multisite() ) {
@@ -813,7 +997,8 @@ trait WPVibe_CLI_Db {
 			$swap[ $value_col ] = null !== $when
 				? 'CASE WHEN ' . $when . ' THEN ' . $mask . ' ELSE ' . $this->esc_sql_ident( $value_col ) . ' END'
 				: null;
-		} elseif ( 'usermeta' === $kind ) {
+		} elseif ( 'usermeta' === $kind || 'postmeta' === $kind ) {
+			// Post meta (#1746) by the same per-row test of the key as user meta: no lookup, so no scan of a large table.
 			$swap['meta_value'] = 'CASE WHEN ' . $this->user_meta_secret_condition( 'meta_key' ) . ' THEN ' . $mask . ' ELSE `meta_value` END';
 		} else {
 			$swap['user_pass']           = 'NULL';
@@ -828,6 +1013,32 @@ trait WPVibe_CLI_Db {
 				}
 			}
 			$select[] = null === $expr ? $this->esc_sql_ident( $column ) : $expr . ' AS ' . $this->esc_sql_ident( $column );
+		}
+		return '(SELECT ' . implode( ', ', $select ) . ' FROM ' . $this->esc_sql_ident( $table ) . ')';
+	}
+
+	/** `(SELECT ... FROM table)` for a plugin table in $plugin_secret_tables, with its secret column masked (#1745). */
+	private function plugin_secret_derived_table( $table, $columns, $plugin ) {
+		global $wpdb;
+		$mask = $wpdb->prepare( '%s', WPVibe_CLI::SECRET_ROW_MASK );
+		$swap = $mask;
+		if ( null !== $plugin['name'] ) {
+			// Lowercased, so a camelCase name (Wordfence's apiKey) matches; any name holding "key" counts.
+			$col = 'LOWER(' . $this->esc_sql_ident( $plugin['name'] ) . ')';
+			$or  = array( $wpdb->prepare( "{$col} LIKE %s", '%key%' ), $wpdb->prepare( "{$col} LIKE %s", '%pass%' ) );
+			// Wordfence secrets under other names: the country-block bypass cookie, and the old 2FA list with its secrets.
+			$or[] = $wpdb->prepare( "{$col} LIKE %s", '%cookieval%' );
+			$or[] = $wpdb->prepare( "{$col} = %s", 'twofactorusers' );
+			foreach ( WPVibe_CLI::SECRET_NAME_PARTS as $part ) {
+				$or[] = $wpdb->prepare( "{$col} LIKE %s", '%' . $part . '%' );
+			}
+			$swap = 'CASE WHEN (' . implode( ' OR ', $or ) . ') THEN ' . $mask . ' ELSE ' . $this->esc_sql_ident( $plugin['mask'] ) . ' END';
+		}
+		$select = array();
+		foreach ( $columns as $column ) {
+			$select[] = 0 === strcasecmp( $plugin['mask'], (string) $column )
+				? $swap . ' AS ' . $this->esc_sql_ident( $column )
+				: $this->esc_sql_ident( $column );
 		}
 		return '(SELECT ' . implode( ', ', $select ) . ' FROM ' . $this->esc_sql_ident( $table ) . ')';
 	}
@@ -859,10 +1070,13 @@ trait WPVibe_CLI_Db {
 		$n     = $this->esc_sql_ident( $name_col );
 		$v     = $this->esc_sql_ident( $value_col );
 		$where = array();
-		// Both columns use a case-insensitive collation in WordPress, so LIKE matches any case without LOWER().
+		// The patterns are lowercase: a column with a case-sensitive collation is lowercased first (#1749).
+		$cs    = $this->case_sensitive_columns( $table );
+		$n_cmp = $this->sql_lowercased_if( $n, $name_col, $cs );
+		$v_cmp = $this->sql_lowercased_if( $v, $value_col, $cs );
 		foreach ( $likes as $like ) {
-			$where[] = $wpdb->prepare( "{$n} LIKE %s", $like );
-			$where[] = $wpdb->prepare( "{$v} LIKE %s", $like );
+			$where[] = $wpdb->prepare( "{$n_cmp} LIKE %s", $like );
+			$where[] = $wpdb->prepare( "{$v_cmp} LIKE %s", $like );
 		}
 		foreach ( $secret as $name ) {
 			$prefix  = WPVibe_CLI::option_list_prefix( $name );
@@ -921,31 +1135,66 @@ trait WPVibe_CLI_Db {
 		return array( 'names' => array_keys( $names ), 'all_candidates' => null );
 	}
 
-	/** SQL true for a user-meta key whose value user meta get withholds (credential keys and USER_META_SECRET_LIKE), or one SECRET_NAME_PARTS names. */
+	/**
+	 * The columns of $table whose collation doesn't compare case-insensitively (anything but `_ci`: `_bin`, `_cs`, `_ks`,
+	 * or none, as on a binary column), lowercase name => the charset to read it as text in, or null when they can't be read. A lowercase LIKE prefilter misses API_KEY in such a
+	 * column (#1749). WordPress creates every text column with a `_ci` collation, so its tables keep the plain LIKE
+	 * (LOWER() over every value was taken out of the masking lookup for its cost, in #1690's review).
+	 */
+	private function case_sensitive_columns( $table ) {
+		global $wpdb;
+		$error            = (string) $wpdb->last_error;
+		$wpdb->last_error = '';
+		$rows             = $this->db_query_call( 'get_results', 'SHOW FULL COLUMNS FROM ' . $this->esc_sql_ident( $table ), ARRAY_A );
+		$failed           = ! is_array( $rows ) || '' !== (string) $wpdb->last_error;
+		$wpdb->last_error = $error;
+		if ( $failed ) {
+			return null;
+		}
+		$out = array();
+		foreach ( $rows as $row ) {
+			$row = (array) $row;
+			if ( ! isset( $row['Field'] ) ) {
+				continue;
+			}
+			$collation = strtolower( (string) ( $row['Collation'] ?? '' ) );
+			if ( '_ci' !== substr( $collation, -3 ) ) {
+				// Binary bytes read as latin1 never fail to convert; the patterns are ASCII.
+				$out[ strtolower( (string) $row['Field'] ) ] = '' === $collation ? 'latin1' : 'utf8mb4';
+			}
+		}
+		return $out;
+	}
+
+	/** $sql, lowercased as text when its column compares case-sensitively; every column when the collations are unknown. */
+	private function sql_lowercased_if( $sql, $column, $case_sensitive ) {
+		if ( null === $case_sensitive ) {
+			return "LOWER(CONVERT({$sql} USING utf8mb4))";
+		}
+		$charset = $case_sensitive[ strtolower( (string) $column ) ] ?? '';
+		return '' === $charset ? $sql : "LOWER(CONVERT({$sql} USING {$charset}))";
+	}
+
+	/** SQL true for a user-meta key whose value user meta get withholds (credential keys and user_meta_secret_likes()). */
 	private function user_meta_secret_condition( $column ) {
 		global $wpdb;
 		$col   = 'LOWER(' . $this->esc_sql_ident( $column ) . ')';
-		$likes = WPVibe_CLI::USER_META_SECRET_LIKE;
-		foreach ( WPVibe_CLI::SECRET_NAME_PARTS as $part ) {
-			$likes[] = '%' . $part . '%';
-		}
-		$likes[] = '%pass';
-		$or      = array();
+		$or    = array();
 		foreach ( WPVibe_CLI::USER_META_CREDENTIAL_KEYS as $key ) {
 			$or[] = $wpdb->prepare( "{$col} = %s", strtolower( $key ) );
 		}
-		foreach ( array_unique( $likes ) as $like ) {
+		foreach ( WPVibe_CLI::user_meta_secret_likes() as $like ) {
 			$or[] = $wpdb->prepare( "{$col} LIKE %s", $like );
 		}
 		return '(' . implode( ' OR ', $or ) . ')';
 	}
 
 	private function secret_clause_refusal() {
-		return $this->error_result( __( 'Refused: PARTITION, index hints (FORCE, USE or IGNORE INDEX) and AS OF / FOR SYSTEM_TIME cannot be used on the options, users or user meta tables in db query, because WPVibe reads those through a copy with secrets masked. Run the read without that clause.', 'vibe-ai' ) );
+		return $this->error_result( __( 'Refused: PARTITION, index hints (FORCE, USE or IGNORE INDEX) and AS OF / FOR SYSTEM_TIME cannot be used on the options, users, user meta or post meta tables, or a plugin table that holds secrets (Wordfence wfconfig, WooCommerce webhooks or payment tokens), in db query, because WPVibe reads those through a copy with secrets masked. Run the read without that clause.', 'vibe-ai' ) );
 	}
 
 	private function secret_read_refusal() {
-		return $this->error_result( __( 'Refused: this read names the options, users or user meta table in a form WPVibe cannot check for secrets (a database-qualified or double-quoted table name, or text whose quoting depends on the server\'s settings). Name the table plainly, e.g. `SELECT option_name FROM {prefix}options WHERE ...`, or use `option get`, `option list`, `user list` or `user meta get`.', 'vibe-ai' ) );
+		return $this->error_result( __( 'Refused: this read names the options, users, user meta or post meta table, or a plugin table that holds secrets (Wordfence wfconfig, WooCommerce webhooks or payment tokens), in a form WPVibe cannot check for secrets (a database-qualified or double-quoted table name, text whose quoting depends on the server\'s settings, or a plugin table whose columns could not be read). Name the table plainly, e.g. `SELECT option_name FROM {prefix}options WHERE ...`, or use `option get`, `option list`, `user list`, `user meta get` or `post meta get`.', 'vibe-ai' ) );
 	}
 
 	/** Cells a read returned masked (by the derived tables above). */
@@ -1184,7 +1433,7 @@ trait WPVibe_CLI_Db {
 			if ( ! $this->db_query_connected() ) {
 				return $this->db_query_connection_lost( false );
 			}
-			$this->db_query_call( 'query', 'ROLLBACK' );
+			$this->db_query_discard_transaction();
 			return $result;
 		};
 		// wpdb::query() returns false with no last_error when the connection is gone and not re-made.
@@ -1195,6 +1444,20 @@ trait WPVibe_CLI_Db {
 			/* translators: %s: SQL error message */
 			return $this->error_result( sprintf( __( 'SQL error: %s', 'vibe-ai' ), $wpdb->last_error ) );
 		}
+		try {
+			return $this->db_query_session_checked( $sql, $abort );
+		} catch ( Throwable $e ) {
+			// A code-0 notice rethrown mid-transaction skipped the checks: never leave it open to a later implicit commit (#1398).
+			if ( $this->db_query_connected() ) {
+				$this->db_query_discard_transaction();
+			}
+			throw $e;
+		}
+	}
+
+	/** db_query_session_transaction's statement and snippet checks, inside the open transaction. */
+	private function db_query_session_checked( $sql, $abort ) {
+		global $wpdb;
 		$unreadable = __( 'Not run: WPVibe could not read the code-snippet storage to check this statement against it, so nothing was changed.', 'vibe-ai' );
 		$before     = $this->code_storage_fingerprint();
 		if ( null === $before ) {
@@ -1222,10 +1485,53 @@ trait WPVibe_CLI_Db {
 			if ( ! $this->db_query_connected() ) {
 				return $this->db_query_connection_lost( true );
 			}
+			$error = $wpdb->last_error;
+			// A failed COMMIT on a live connection can leave the transaction open (#1398).
+			$this->db_query_reopen_connection();
 			/* translators: %s: SQL error message */
-			return $this->error_result( sprintf( __( 'SQL error: %s', 'vibe-ai' ), $wpdb->last_error ) );
+			return $this->error_result( sprintf( __( 'SQL error: %s', 'vibe-ai' ), $error ) );
 		}
 		return (int) $affected;
+	}
+
+	/** ROLLBACK the open transaction; when that fails, a fresh connection, so the server discards it (#1398). */
+	private function db_query_discard_transaction() {
+		global $wpdb;
+		$wpdb->last_error = ''; // The statement's own error, so it can't read as the ROLLBACK's.
+		try {
+			$rolled_back = false !== $this->db_query_call( 'query', 'ROLLBACK' ) && '' === (string) $wpdb->last_error;
+		} catch ( Throwable $e ) {
+			$rolled_back = false;
+		}
+		if ( ! $rolled_back ) {
+			$this->db_query_reopen_connection();
+		}
+	}
+
+	/**
+	 * Closes wpdb's connection, which ends its open transaction without a commit, and opens a new one: after close()
+	 * wpdb::query() answers false for the rest of the request. Session SQL runs only on core wpdb (site_allows_session_sql).
+	 * The new connection has core's charset and SQL mode, not any session state set on the old one. db_connect() turns
+	 * mysqli reporting off, so the site's mode is put back; its connect warning is masked, as check_connection() does.
+	 */
+	private function db_query_reopen_connection() {
+		global $wpdb;
+		$report_mode     = class_exists( 'mysqli_driver' ) ? ( new mysqli_driver() )->report_mode : null;
+		$error_reporting = error_reporting();
+		try {
+			$wpdb->close();
+			if ( $error_reporting & E_WARNING ) {
+				error_reporting( $error_reporting ^ E_WARNING ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting, WordPress.PHP.DiscouragedPHPFunctions.runtime_configuration_error_reporting
+			}
+			$wpdb->db_connect( false );
+		} catch ( Throwable $e ) {
+			// Strict reporting throws on a failed connect; the old connection, and with it the transaction, is already gone.
+		} finally {
+			error_reporting( $error_reporting ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting, WordPress.PHP.DiscouragedPHPFunctions.runtime_configuration_error_reporting
+			if ( null !== $report_mode ) {
+				mysqli_report( $report_mode );
+			}
+		}
 	}
 
 	private function db_query_connection_lost( $at_commit ) {
@@ -1305,13 +1611,15 @@ trait WPVibe_CLI_Db {
 		return $found;
 	}
 
-	/** Whether any identifier anywhere in the statement (not only its write target) is a protected table. */
+	/** Whether any identifier anywhere in the statement (not only its write target) is a protected table or holds secrets. */
 	private function sql_any_protected_table_named( $sql ) {
 		global $wpdb;
 		$sql = str_ireplace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
 		foreach ( array( true, false ) as $backslash ) {
-			foreach ( $this->sql_identifier_tokens( $sql, $backslash ) as $token ) {
-				if ( 'p' !== $token[0] && null !== $this->protected_table_key( $token[1] ) ) {
+			$tokens = $this->sql_identifier_tokens( $sql, $backslash );
+			foreach ( $tokens as $i => $token ) {
+				// Another database's secret table counts too (#1776), or the preview's count would read it before approval.
+				if ( 'p' !== $token[0] && ( null !== $this->protected_table_key( $token[1] ) || null !== $this->secret_table_kind( $token[1] ) || null !== $this->other_schema_secret_kind( $tokens, $i ) ) ) {
 					return true;
 				}
 			}
@@ -2110,7 +2418,7 @@ trait WPVibe_CLI_Db {
 	 * Broad on purpose and independent of the search text; the preview judges these rows in PHP rather than leaving
 	 * them out. Never NULL: a NULL column reads as '', so a row lands in exactly one of the preview's two counts.
 	 */
-	private function sr_secret_candidates( $name_col, $value_cols ) {
+	private function sr_secret_candidates( $name_col, $value_cols, $table ) {
 		global $wpdb;
 		$parts = array( 'pass' );
 		foreach ( WPVibe_CLI::SECRET_NAME_PARTS as $part ) {
@@ -2119,9 +2427,11 @@ trait WPVibe_CLI_Db {
 			}
 		}
 		$or = array();
+		$cs = $this->case_sensitive_columns( $table ); // The parts are lowercase (#1749).
 		foreach ( array_unique( array_filter( array_merge( array( $name_col ), $value_cols ) ) ) as $col ) {
+			$cmp = $this->sql_lowercased_if( 'COALESCE(' . $this->esc_sql_ident( $col ) . ", '')", $col, $cs );
 			foreach ( $parts as $part ) {
-				$or[] = 'COALESCE(' . $this->esc_sql_ident( $col ) . ", '')" . $wpdb->prepare( ' LIKE %s', '%' . $part . '%' );
+				$or[] = $cmp . $wpdb->prepare( ' LIKE %s', '%' . $part . '%' );
 			}
 		}
 		return $or ? 'IFNULL((' . implode( ' OR ', $or ) . '), 0)' : '0';
@@ -2136,7 +2446,7 @@ trait WPVibe_CLI_Db {
 	private function sr_preview_count_table( $table, $primary_keys, $name_col, $scoped, $where, $old, $new, $cap, $deadline, $want_ids ) {
 		global $wpdb;
 		$t        = $this->esc_sql_ident( $table );
-		$risky    = $this->sr_secret_candidates( $name_col, $scoped );
+		$risky    = $this->sr_secret_candidates( $name_col, $scoped, $table );
 		$pk_sql   = implode( ', ', array_map( array( $this, 'esc_sql_ident' ), $primary_keys ) );
 		$old_json = $this->json_encode_strip_quotes( $old );
 		$new_json = $this->json_encode_strip_quotes( $new );
@@ -2391,6 +2701,9 @@ trait WPVibe_CLI_Db {
 
 
 	private function replace_in_value( $data, $old, $new, $old_json, $new_json, $depth = 0 ) {
+		if ( 0 === $depth ) {
+			$this->sr_walked = array();
+		}
 		if ( $depth > 64 ) {
 			return $data;
 		}
@@ -2440,6 +2753,13 @@ trait WPVibe_CLI_Db {
 			return $data;
 		}
 		if ( is_object( $data ) ) {
+			// A value's objects can point back to their parent (unserialize keeps references): reached again, an object is
+			// already replaced, so walking it again would only replace inside it again, once per level (#1867).
+			$id = spl_object_id( $data );
+			if ( isset( $this->sr_walked[ $id ] ) ) {
+				return $data;
+			}
+			$this->sr_walked[ $id ] = $data;
 			foreach ( get_object_vars( $data ) as $k => $v ) {
 				if ( is_string( $k ) && WPVibe_CLI::is_secret_field( $k ) ) {
 					continue;
@@ -2546,7 +2866,10 @@ trait WPVibe_CLI_Db {
 		return true;
 	}
 
-	/** Refuse (before any write) an option_name rewrite that moves a row into or out of a BLOCKED_OPTIONS name. */
+	/**
+	 * Refuse (before any write) an option_name rewrite that moves a row into or out of a BLOCKED_OPTIONS name, or that changes
+	 * whether the name is one option reads mask as a secret (#1702).
+	 */
 	private function search_replace_protected_option_refusal( $tables, $skip_columns, $include_columns, $old, $new ) {
 		global $wpdb;
 		$old_json = $this->json_encode_strip_quotes( $old );
@@ -2580,6 +2903,21 @@ trait WPVibe_CLI_Db {
 					return $this->error_result( sprintf(
 						/* translators: 1: table name, 2: current option name, 3: option name after the replacement */
 						__( 'Refused: this search-replace would rename the option "%2$s" to "%3$s" in %1$s. Renaming an option into or out of a name WPVibe protects (site identity, active plugins, auth keys, WPVibe connection and hand-off state) is blocked even with approval, and so is renaming one to a non-ASCII name. Nothing was changed. To replace only the values, re-run with --skip-columns=option_name, or use a more specific search string.', 'vibe-ai' ),
+						$table,
+						$name,
+						$renamed
+					) );
+				}
+				// #1702: option reads mask a secret-named option's value by its name, so renaming one to a plain name would print
+				// the secret, and renaming a plain one into a secret name would hide a value the user expects to read. A rename
+				// between two secret names (myplugin_license_key to acme_license_key) stays masked, so it runs.
+				$secret = function ( $n ) {
+					return WPVibe_CLI::is_secret_option( $n ) || WPVibe_CLI::is_secret_field( $n );
+				};
+				if ( $secret( $name ) !== $secret( $renamed ) ) {
+					return $this->error_result( sprintf(
+						/* translators: 1: table name, 2: current option name, 3: option name after the replacement */
+						__( 'Refused: this search-replace would rename the option "%2$s" to "%3$s" in %1$s. Only one of the two names is one WPVibe treats as holding a secret (an API key, password, token or license key), and option reads hide a secret by its name, so renaming into or out of such a name is blocked even with approval. Nothing was changed. To replace only the values, re-run with --skip-columns=option_name, or use a more specific search string.', 'vibe-ai' ),
 						$table,
 						$name,
 						$renamed

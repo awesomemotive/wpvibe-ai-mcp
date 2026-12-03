@@ -12,6 +12,8 @@ defined( 'ABSPATH' ) || exit;
 class WPVibe_App_Password_Policy {
 
 	const OPTION = 'wpvibe_allow_app_passwords';
+	// Set by the site owner on the WPVibe page: WP 2FA's API-login block then applies to WPVibe's passwords too.
+	const WP2FA_OFF = 'wpvibe_wp2fa_exception_off';
 
 	// When a WPVibe REST request found Application Passwords off, though wp-admin may see them on (#1602). Refreshed at most
 	// daily while they stay off, so a site that stays blocked keeps the note.
@@ -97,12 +99,79 @@ class WPVibe_App_Password_Policy {
 	public static function note_wpvibe_password( $error, $user, $item ) {
 		$user_id                  = is_object( $user ) && isset( $user->ID ) ? (int) $user->ID : (int) $user;
 		self::$wp2fa_wpvibe_user = ( is_ssl() && self::wpvibe_request() && is_array( $item ) && self::is_wpvibe_password( $item ) ) ? $user_id : 0;
+		if ( $error instanceof WP_Error && ! $error->has_errors() && self::wp2fa_check_pending( $user_id )
+			&& ! apply_filters( 'two_factor_user_api_login_enable', false, $user_id ) ) {
+			// Not translated: with _locale=user, translating here would look up this same user again.
+			$error->add( 'invalid_application_credentials', 'Error: API login for user disabled.' );
+		}
+	}
+
+	/** An early user lookup can log a password in before WP 2FA registers its check, so its block is applied here until then. */
+	private static function wp2fa_check_pending( $user_id ) {
+		// WP 2FA registers it during plugins_loaded, so after that a missing check was removed on purpose.
+		if ( did_action( 'plugins_loaded' ) && ! doing_action( 'plugins_loaded' ) ) {
+			return false;
+		}
+		if ( ! $user_id || ! get_user_meta( $user_id, 'wp_2fa_enabled_methods', true ) ) {
+			return false;
+		}
+		if ( has_action( 'wp_authenticate_application_password_errors', array( 'WP2FA\\Authenticator\\Login', 'check_application_password_errors' ) ) ) {
+			return false;
+		}
+		return version_compare( self::wp2fa_version(), '4.3.0', '>=' );
+	}
+
+	/** WP 2FA's version, from its plugin header when a lookup runs before its file has loaded. */
+	private static function wp2fa_version() {
+		if ( defined( 'WP_2FA_VERSION' ) ) {
+			return WP_2FA_VERSION;
+		}
+		$active = array_merge( (array) get_option( 'active_plugins', array() ), array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) );
+		foreach ( $active as $plugin ) {
+			if ( 'wp-2fa.php' === basename( $plugin ) ) {
+				return (string) get_file_data( WP_PLUGIN_DIR . '/' . $plugin, array( 'Version' => 'Version' ) )['Version'];
+			}
+		}
+		return '';
 	}
 
 	public static function allow_wp2fa_api_login( $enabled, $user_id ) {
+		if ( get_option( self::WP2FA_OFF ) ) {
+			return $enabled;
+		}
 		// Only while that password's check runs: a later login in the same request (XML-RPC multicall) gets no yes.
 		return $enabled || ( self::$wp2fa_wpvibe_user > 0 && (int) $user_id === self::$wp2fa_wpvibe_user
 			&& doing_action( 'wp_authenticate_application_password_errors' ) );
+	}
+
+	/** Whether this site runs a WP 2FA that blocks API logins (4.3.0 on), so allow_wp2fa_api_login() matters. */
+	public static function wp2fa_blocks_api_logins() {
+		return defined( 'WP_2FA_VERSION' ) && version_compare( WP_2FA_VERSION, '4.3.0', '>=' );
+	}
+
+	/** What the WPVibe page tells the site owner about that exception. */
+	public static function wp2fa_exception_note() {
+		$note = get_option( self::WP2FA_OFF )
+			? __( 'WP 2FA is on and applies to WPVibe\'s Application Passwords too, so your AI usually can\'t connect with an account that has 2FA set up.', 'vibe-ai' )
+			: __( 'WP 2FA is on. So your AI can work here, this site lets WPVibe\'s Application Passwords log in without a second factor. WPVibe recognizes one by its WPVibe app ID or a name starting with WPVibe, on an HTTPS request marked as WPVibe\'s. Anyone who can add an Application Password to an account can set both, so a signed-in user or a stolen session could use this. Turn it off to apply WP 2FA to these passwords too. Your AI then usually can\'t connect with an account that has 2FA set up.', 'vibe-ai' );
+		if ( ! is_multisite() ) {
+			return $note;
+		}
+		if ( self::can_restore_wp2fa_exception() ) {
+			return $note . ' ' . __( 'This switch covers this site only, and accounts are shared across the network.', 'vibe-ai' );
+		}
+		// A subsite administrator: turning WP 2FA on for WPVibe is one-way for them, so say so before they click (#1918).
+		return $note . ' ' . ( get_option( self::WP2FA_OFF )
+			? __( 'Only a network administrator can let WPVibe past WP 2FA again here. Accounts are shared across the network.', 'vibe-ai' )
+			: __( 'This switch covers this site only, and accounts are shared across the network. Once WP 2FA applies to WPVibe here, only a network administrator can turn that back.', 'vibe-ai' ) );
+	}
+
+	/**
+	 * Whether this account may let WPVibe past WP 2FA again: on a network, only a super admin (#1918). is_super_admin() reads
+	 * the network's own list, which no role or user capability changes; manage_network_options can be granted on a site.
+	 */
+	public static function can_restore_wp2fa_exception() {
+		return ! is_multisite() || is_super_admin();
 	}
 
 	/** Whether the account holds a password allow_for_user() lets through the site owner's block; the admin card names it when not (#909). */

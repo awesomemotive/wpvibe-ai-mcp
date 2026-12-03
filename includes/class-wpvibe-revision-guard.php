@@ -89,10 +89,45 @@ class WPVibe_Revision_Guard {
 		foreach ( $meta_keys as $key ) {
 			$value = get_post_meta( $post->ID, $key, true );
 			if ( '' !== $value && array() !== $value ) {
-				update_metadata( 'post', (int) $revision_id, $key, wp_slash( $value ) );
+				self::put_meta( (int) $revision_id, $key, $value );
 			}
 		}
 		return (int) $revision_id;
+	}
+
+	/**
+	 * Writes $value to $post_id's $key (a revision's too: update_post_meta would write a revision's parent), slashed by
+	 * slash_deep and unslashed once by core.
+	 */
+	public static function put_meta( $post_id, $key, $value ) {
+		$slashed = self::slash_deep( $value );
+		// Core's update_metadata unslashes an object in place and, for a key not stored yet, hands it on to add_metadata,
+		// which unslashes it again (#1293): add_metadata directly for a new key, so the value is unslashed exactly once.
+		return metadata_exists( 'post', (int) $post_id, $key )
+			? update_metadata( 'post', (int) $post_id, $key, $slashed )
+			: add_metadata( 'post', (int) $post_id, $key, $slashed );
+	}
+
+	/**
+	 * wp_slash() for a value update_metadata() will unslash, objects included: core's wp_slash leaves an object alone,
+	 * but update_metadata unslashes into its properties, so a builder's stdClass layout lost every backslash (#1293).
+	 * Arrays and strings come out as wp_slash gives them. Objects are copied, never changed in place.
+	 */
+	public static function slash_deep( $value ) {
+		if ( is_string( $value ) ) {
+			return addslashes( $value );
+		}
+		if ( is_array( $value ) ) {
+			return array_map( array( __CLASS__, 'slash_deep' ), $value );
+		}
+		if ( is_object( $value ) ) {
+			$copy = clone $value;
+			foreach ( get_object_vars( $copy ) as $name => $prop ) {
+				$copy->$name = self::slash_deep( $prop );
+			}
+			return $copy;
+		}
+		return $value;
 	}
 
 	/** For posts this request changed with revisions off: the change can't be undone from WordPress. '' when none. */

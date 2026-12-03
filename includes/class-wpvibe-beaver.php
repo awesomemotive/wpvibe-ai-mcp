@@ -73,6 +73,16 @@ class WPVibe_Beaver {
 			),
 		) );
 
+		register_rest_route( $ns, '/beaver/restore-revision', array(
+			'methods'             => 'POST',
+			'callback'            => array( $this, 'restore_revision' ),
+			'permission_callback' => array( $this, 'can_restore_revision' ),
+			'args'                => array(
+				'id'          => array( 'type' => 'integer', 'required' => true, 'sanitize_callback' => 'absint' ),
+				'revision_id' => array( 'type' => 'integer', 'required' => true, 'sanitize_callback' => 'absint' ),
+			),
+		) );
+
 		register_rest_route( $ns, '/beaver/modules', array(
 			'methods'             => 'GET',
 			'callback'            => array( $this, 'list_modules' ),
@@ -133,6 +143,17 @@ class WPVibe_Beaver {
 		$status = (string) $request->get_param( 'status' );
 		$status = '' !== $status ? $status : ( 'publish' === $post->post_status ? 'publish' : 'draft' );
 		return $this->check_post_caps( $post->post_type, 'update', $id, $status );
+	}
+
+	/** restore-revision writes the post's layout, keeping its status: edit_post, and the publish capability on a published post. */
+	public function can_restore_revision( $request ) {
+		$base = $this->can_edit_posts();
+		if ( true !== $base ) {
+			return $base;
+		}
+		$id   = (int) $request->get_param( 'id' );
+		$post = $id ? get_post( $id ) : null;
+		return $post ? $this->check_post_caps( $post->post_type, 'update', $id, $post->post_status ) : self::post_not_found( $id );
 	}
 
 	private static function post_not_found( $id ) {
@@ -299,6 +320,8 @@ class WPVibe_Beaver {
 			return $valid;
 		}
 
+		// Before the title change below, so the copy is the page as it was.
+		$undo_id    = $id ? $this->snapshot_layout( get_post( $id ), $warnings ) : null;
 		$created_id = 0;
 		if ( ! $id ) {
 			$id = wp_insert_post( array(
@@ -317,7 +340,7 @@ class WPVibe_Beaver {
 
 		$result = $this->write_layout( $id, $draft, $status, $created_id, $warnings );
 		if ( is_wp_error( $result ) ) {
-			return $result;
+			return self::with_undo_id( $result, $undo_id );
 		}
 
 		// Themer layout metadata (fl-theme-layout CPT reuses _fl_builder_data).
@@ -335,7 +358,148 @@ class WPVibe_Beaver {
 			$response['merged']  = true;
 			$response['deleted'] = $deleted;
 		}
-		return rest_ensure_response( $response );
+		return rest_ensure_response( self::with_undo_result( $response, $undo_id ) );
+	}
+
+	/** Beaver's layout and its settings, published and draft: WordPress revisions carry none of them. */
+	const LAYOUT_KEYS = array( '_fl_builder_data', '_fl_builder_data_settings', '_fl_builder_draft', '_fl_builder_draft_settings' );
+	/** A Themer layout's type, locations and settings, which save-page can change with the layout. */
+	const THEMER_KEYS = array( '_fl_theme_layout_type', '_fl_theme_builder_locations', '_fl_theme_layout_settings' );
+
+	/**
+	 * Before a save overwrites a Beaver layout (#1293): keep the post as a revision holding a copy of its layout, which
+	 * restore-revision puts back. The revision id, or null: none when there is no layout to keep, and a warning when
+	 * revisions are off for the post. As Bricks' save does (#1672).
+	 */
+	private function snapshot_layout( $post, array &$warnings ) {
+		if ( ! $post || ! $this->holds_layout( $post->ID ) ) {
+			return null;
+		}
+		$revision_id = WPVibe_Revision_Guard::snapshot( $post, 'fl-theme-layout' === $post->post_type ? array_merge( self::LAYOUT_KEYS, self::THEMER_KEYS ) : self::LAYOUT_KEYS );
+		if ( ! $revision_id || ! $this->holds_layout( $revision_id ) ) {
+			$warnings[] = __( 'WordPress kept no copy of this layout as it was before the save (revisions are off for this post type, or WordPress refused the revision or its layout), so this save cannot be undone with beaver/restore-revision.', 'vibe-ai' );
+			return null;
+		}
+		return $revision_id;
+	}
+
+	private function holds_layout( $post_id ) {
+		foreach ( array( '_fl_builder_data', '_fl_builder_draft' ) as $key ) {
+			$value = get_post_meta( $post_id, $key, true );
+			if ( ! empty( $value ) && is_array( $value ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** An error after the snapshot still hands back the way to undo what was written before it. */
+	private static function with_undo_id( $error, $undo_id ) {
+		// A revision limit of 1 can already have pruned the copy by the time the save fails.
+		if ( $undo_id && get_post( $undo_id ) ) {
+			$data = $error->get_error_data();
+			$error->add_data( array_merge( is_array( $data ) ? $data : array(), array( 'undo_revision_id' => (int) $undo_id ) ) );
+		}
+		return $error;
+	}
+
+	private static function with_undo_result( array $out, $undo_id ) {
+		// A low revision limit can prune the copy as soon as the save's own revision lands.
+		if ( $undo_id && get_post( $undo_id ) ) {
+			$out['undo_revision_id'] = (int) $undo_id;
+		} elseif ( $undo_id ) {
+			$out['warnings'][] = __( 'The copy of this layout from before the save was removed by the site\'s revision limit, so this save cannot be undone with beaver/restore-revision.', 'vibe-ai' );
+		}
+		return $out;
+	}
+
+	public function restore_revision( WP_REST_Request $request ) {
+		$result = $this->do_restore( (int) $request->get_param( 'id' ), (int) $request->get_param( 'revision_id' ) );
+		return is_wp_error( $result ) ? $result : rest_ensure_response( $result );
+	}
+
+	/**
+	 * Puts back the layout a revision holds, through the same gate and write as save-page: Beaver's kses check and the
+	 * code-field strip for an account without unfiltered_html, then save_layout. The layout it replaces is kept as a
+	 * revision too, so a restore can be undone.
+	 */
+	public function do_restore( $id, $revision_id ) {
+		$check = $this->fl_builder_check();
+		if ( is_wp_error( $check ) ) {
+			return $check;
+		}
+		$post = get_post( $id );
+		if ( ! $post ) {
+			return self::post_not_found( $id );
+		}
+		$code_post = WPVibe_Code_Snippet::code_post_write_error( $post->post_type, $id );
+		if ( $code_post ) {
+			return $code_post;
+		}
+		$caps = $this->check_post_caps( $post->post_type, 'update', $id, $post->post_status );
+		if ( is_wp_error( $caps ) ) {
+			return $caps;
+		}
+		$revision = get_post( $revision_id );
+		// An autosave is the editor's unsaved draft, not a version of the page.
+		if ( ! $revision || 'revision' !== $revision->post_type || (int) $revision->post_parent !== (int) $id || wp_is_post_autosave( $revision ) ) {
+			/* translators: 1: revision ID, 2: post ID */
+			return new WP_Error( 'revision_not_found', sprintf( __( 'Revision %1$d is not a revision of post %2$d.', 'vibe-ai' ), $revision_id, $id ), WPVibe_Error_Contract::data( 'not_found', false, array( 'status' => 404 ) ) );
+		}
+		$layout = get_post_meta( $revision_id, '_fl_builder_data', true );
+		if ( empty( $layout ) || ! is_array( $layout ) ) {
+			$layout = get_post_meta( $revision_id, '_fl_builder_draft', true );
+		}
+		if ( empty( $layout ) || ! is_array( $layout ) ) {
+			/* translators: %d: revision ID */
+			return new WP_Error( 'no_beaver_data', sprintf( __( 'Revision %d holds no Beaver Builder layout, so it cannot restore the page. Nothing was changed.', 'vibe-ai' ), $revision_id ), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) ) );
+		}
+		// A copy: the code-field strip changes nodes in place, and the revision keeps what it holds.
+		$draft = unserialize( serialize( $layout ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- a deep copy of our own stored meta.
+		$warnings = array();
+		if ( ! $this->user_has_unfiltered_html() ) {
+			$unsafe = $this->find_unsafe_node( $draft );
+			if ( null !== $unsafe ) {
+				return new WP_Error( 'forbidden_html', sprintf(
+					/* translators: %s: node id */
+					__( 'Node %s contains HTML your account is not permitted to save (missing the unfiltered_html capability). Remove scripts/unsafe markup, or have an administrator save it.', 'vibe-ai' ),
+					$unsafe
+				), WPVibe_Error_Contract::data( 'capability_role', false, array( 'status' => 403 ) ) );
+			}
+			$this->strip_code_fields( $draft, $warnings );
+		}
+		// Read before the snapshot and save below, which can let the site's revision limit prune this revision.
+		$may_save_code = $this->user_has_unfiltered_html();
+		$rest          = array();
+		if ( $may_save_code ) {
+			foreach ( array_merge( array( '_fl_builder_draft', '_fl_builder_data_settings', '_fl_builder_draft_settings' ), 'fl-theme-layout' === $post->post_type ? self::THEMER_KEYS : array() ) as $key ) {
+				$rest[ $key ] = get_post_meta( $revision_id, $key, true );
+			}
+		}
+		$undo_id = $this->snapshot_layout( $post, $warnings );
+		$result  = $this->write_layout( $id, $draft, $post->post_status, 0, $warnings );
+		if ( is_wp_error( $result ) ) {
+			return self::with_undo_id( $result, $undo_id );
+		}
+		// The rest of the page as it was: its unpublished editor draft, its layout settings, and a Themer layout's type,
+		// locations and settings, which save_layout or the save replaced. They can hold custom JS and CSS unchecked by the
+		// gate above, so only for an account that may save code; anyone else gets the published layout back alone.
+		if ( $may_save_code ) {
+			foreach ( $rest as $key => $value ) {
+				if ( '' !== $value && array() !== $value ) {
+					WPVibe_Revision_Guard::put_meta( $id, $key, $value );
+				}
+			}
+		} else {
+			$warnings[] = __( 'The published layout was restored. Its unpublished draft and layout settings (which can hold custom CSS and JS) were left as they are, because the connected account lacks the capability to save code.', 'vibe-ai' );
+		}
+		return self::with_undo_result( array(
+			'id'                   => $id,
+			'restored_revision_id' => (int) $revision_id,
+			'url'                  => get_permalink( $id ),
+			'edit_url'             => admin_url( 'post.php?post=' . $id . '&action=edit' ),
+			'warnings'             => $warnings,
+		), $undo_id );
 	}
 
 	/** The saved layout with the sent nodes laid over it (settings merge by key) and `delete` removed with descendants. */

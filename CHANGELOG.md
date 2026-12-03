@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.25.0] - 2026-12-03
+
+- Feature: On sites running WP 2FA 4.3 or later, the WPVibe settings page now says when WPVibe's Application Passwords may log in without a second factor, and the site owner can turn that exception off, or back on, with one button. On a multisite network, only a network administrator can turn it back on.
+- Feature: Beaver Builder pages keep the layout a save or merge replaces as a revision, and your AI can put it back.
+- Feature: When your AI opens a page, it learns whether live reload is on for the connected account.
+- Fix: Administrators can find and read WPForms forms through WPVibe again. Changes to a form go through WPForms' own abilities, so a direct edit can't break the form or skip WPForms' switch for AI changes, including while WPForms is inactive.
+- Fix: Check site connectivity no longer ends with "This check expired or already ran" on hosts whose object cache isn't shared between PHP workers.
+- Fix: A database query that stops early on an error no longer leaves its transaction open.
+- Fix: An Elementor save that Elementor refuses now reports an error, instead of success with nothing saved.
+- Fix: Uploading media says when the site's storage is full or its temporary folder can't be written, instead of blaming the URL.
+- Fix: Your AI can edit Additional CSS with the same rights the Customizer asks for, and the CSS stays where the Customizer keeps it.
+- Fix: A database query refused for its quoting, character set or trailing comment says which, with advice, instead of "Multiple SQL statements".
+- Fix: On the Themes screen, a WPVibe draft theme no longer shows Activate and Live Preview buttons that do nothing, and a note says what it is.
+- Fix: Restoring a theme says when what came back is a leftover folder rather than a publish's backup.
+- Fix: Restoring a theme backup on a server with PHP's openssl_decrypt or hash_hkdf turned off says the backup can't be read on that server, instead of calling it damaged.
+- Fix: Listing files in a wp-content folder that doesn't exist names the folders that are there, so your AI can find the right path.
+- Fix: Search and replace no longer repeats a replacement inside a value whose objects point back to each other.
+- Hardening: Database queries hide the secrets in another WordPress install's options and users tables when two sites share one database, as they already do for this site's own tables, and refuse to read those tables in another database.
+- Hardening: Database queries hide Wordfence's keys, WooCommerce webhook secrets and saved payment tokens.
+- Hardening: Theme mod reads and user, post and term meta reads hide the same secrets that option reads hide, and so do database queries on post meta.
+- Hardening: Customizer drafts show their theme mod and option secrets masked, as theme mod and option reads do, and an edit that carries the mask back is refused.
+- Hardening: Reading a term's meta with an empty or "0" key asks for a key instead of returning all of the term's meta.
+- Hardening: On sites running WP 2FA 4.3 or later, WPVibe applies WP 2FA's block on API logins itself when another plugin looks up the user early, so an Application Password that isn't WPVibe's is refused for a user with two-factor login.
+- Hardening: Publishing a draft theme stops the first time if the live theme changed since the draft was made, so those changes aren't overwritten unnoticed.
+- Hardening: Theme commands take exact folder names only, refuse paths, and won't delete a theme holding a symlink or a folder the live theme uses.
+- Hardening: Deleting a post meta value with --force and an empty value waits for approval, like deleting every row.
+- Hardening: Search and replace refuses to rename an option into or out of a secret name.
+- Hardening: Secret masks show none of a password, and also cover camelCase names, passphrases, credentials, auth codes and case-sensitive database collations.
+- Hardening: Theme backups no longer take in zips from the old plain backup folder, and a leftover backup kept beside a complete one can no longer be renamed into one a restore picks.
+- Hardening: Hiding secrets in option reads, option lists and search and replace shares one time limit per request, so options with deeply nested values can't stall the site.
+- Hardening: Theme publish, rollback and restore messages name theme folders from wp-content/ instead of the full server path.
+- Hardening: Searching a WPForms form's content hides its secret settings, such as webhook tokens and payment keys, as database queries do.
+
 ## [1.24.3] - 2026-11-22
 
 - Fix: Publishing a draft theme no longer runs into the host's time limit on servers without PHP's sodium extension. Theme backups there are now encrypted with OpenSSL, which takes well under a second for most themes instead of up to minutes. On those servers, large backups made by older versions can still be slow to restore, and a backup made by 1.24.3 can't be restored after downgrading to an older version.

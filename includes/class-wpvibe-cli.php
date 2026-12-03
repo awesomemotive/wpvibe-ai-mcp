@@ -335,23 +335,10 @@ class WPVibe_CLI {
 	/**
 	 * Key patterns whose VALUES are withheld on read (write stays allowed):
 	 * plugin-stored secrets — 2FA/TOTP seeds, backup codes, API keys — must not
-	 * enter the model transcript. Best-effort by naming convention; matched
-	 * against the lowercased key. A false positive only hides a value the user
-	 * can still see in wp-admin, so patterns lean broad.
-	 */
-	const USER_META_SECRET_VALUE_PATTERNS = array(
-		'/secret/',
-		'/totp/',
-		'/two[_-]?factor/',
-		'/2fa/',
-		'/backup[_-]?codes/',
-		'/api[_-]?(key|token)/',
-		'/private[_-]?key/',
-		'/password/',
-	);
-	/**
-	 * USER_META_SECRET_VALUE_PATTERNS as SQL LIKE patterns, for db query's user-meta table (#1624): `_` is LIKE's
-	 * any-one-character, so `two_factor` also covers two-factor. Keep the two lists in step.
+	 * enter the model transcript. Best-effort by naming convention. A false
+	 * positive only hides a value the user can still see in wp-admin, so patterns
+	 * lean broad. SQL LIKE patterns: `_` is any one character, so `two_factor`
+	 * also covers two-factor. Read through user_meta_secret_likes().
 	 */
 	const USER_META_SECRET_LIKE = array(
 		'%secret%', '%totp%', '%two_factor%', '%twofactor%', '%2fa%', '%backup_codes%', '%backupcodes%',
@@ -428,6 +415,8 @@ class WPVibe_CLI {
 		// The theme swap record and the sweep's state (#1691 review): the record names folders the sweep moves and an archive
 		// it deletes, so no command may write it.
 		'wpvibe_theme_swap',
+		// The site owner's choice to apply WP 2FA to WPVibe: option commands must not undo it.
+		'wpvibe_wp2fa_exception_off',
 		'_transient_wpvibe_theme_sweep_*',
 		'_transient_timeout_wpvibe_theme_sweep_*',
 		'_site_transient_wpvibe_theme_sweep_*',
@@ -482,13 +471,18 @@ class WPVibe_CLI {
 	/**
 	 * Parts of a name that mark its value as a secret, for an option's own name and for every key inside its value
 	 * (wp_mail_smtp's smtp.pass, woocommerce_stripe_settings' secret_key, woocommerce_paypal_settings' api_password).
-	 * Matched lowercased with `-` read as `_`, anywhere in the name, plus `pass` alone or at the end (`smtp_pass`).
+	 * Matched lowercased with `-` read as `_`, anywhere in the name, plus a name ending in `pass` (`smtp_pass`,
+	 * camelCase `smtpPass`) that isn't a word like bypass (NOT_SECRET_PASS_WORDS).
 	 * Never a bare `key`: cache_key, meta_key and publishable_key are not secrets.
 	 */
 	const SECRET_NAME_PARTS = array(
-		'password', 'passwd', 'secret', 'token', 'api_key', 'apikey', 'private_key', 'privatekey', 'access_key',
-		'accesskey', 'api_signature', 'license_key', 'licence_key', 'licensekey', 'licencekey',
+		'password', 'passwd', 'passphrase', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'private_key', 'privatekey',
+		'access_key', 'accesskey', 'api_signature', 'license_key', 'licence_key', 'licensekey', 'licencekey',
+		'credential', 'auth_code', 'authcode',
 	);
+
+	/** Words that end in `pass` without naming a password (#1749). */
+	const NOT_SECRET_PASS_WORDS = array( 'bypass', 'compass', 'surpass', 'trespass', 'overpass', 'underpass' );
 
 	/** Names that describe a secret's setting rather than hold it (see is_secret_field). */
 	const SECRET_FIELD_SETTING = '/^(max|min)_|_(endpoint|page|page_id|slug|url|uri|label|text|title|type|mode|method|field|length|len|strength|policy|ttl|expires|expiry|expiration|lifetime|timeout|interval|count|limit|id|enabled|required|min|max|at|time|issued|reset|rule|rules|placeholder|message|hint)$/';
@@ -954,6 +948,31 @@ class WPVibe_CLI {
 		return array_values( array_unique( $names ) );
 	}
 
+	/** The one rule for which user-meta keys hold a secret, as lowercase SQL LIKE patterns: user meta get, user meta list and db query all use it. */
+	public static function user_meta_secret_likes() {
+		$likes = self::USER_META_SECRET_LIKE;
+		foreach ( self::SECRET_NAME_PARTS as $part ) {
+			$likes[] = '%' . $part . '%';
+		}
+		$likes[] = '%pass';
+		return array_values( array_unique( $likes ) );
+	}
+
+	/**
+	 * Whether a user-meta key matches user_meta_secret_likes(), as MySQL's LIKE would: `_` is one character, not one
+	 * byte, so `api–key` matches. A key that isn't valid UTF-8 can't be matched, so it counts as a secret.
+	 */
+	public static function is_user_meta_secret_name( $key ) {
+		$key = strtolower( (string) $key );
+		foreach ( self::user_meta_secret_likes() as $like ) {
+			$hit = preg_match( '/^' . strtr( preg_quote( $like, '/' ), array( '%' => '.*', '_' => '.' ) ) . '$/Dsu', $key );
+			if ( 0 !== $hit ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Whether $name is an option whose whole value is a secret (SECRET_OPTIONS, a connector's option): reads refuse it. */
 	public static function is_secret_option( $name ) {
 		return null !== self::match_option_name( $name, array_merge( self::SECRET_OPTIONS, self::connector_secret_options() ) );
@@ -965,8 +984,18 @@ class WPVibe_CLI {
 	 */
 	public static function is_secret_field( $name ) {
 		$name = str_replace( '-', '_', strtolower( trim( (string) $name ) ) );
-		if ( 'pass' === $name || '_pass' === substr( $name, -5 ) ) {
-			return true;
+		if ( 'pass' === substr( $name, -4 ) ) {
+			// A word like bypass rules out only this rule: api_token_bypass is still a secret by its other parts (#1889).
+			$pass_word = false;
+			foreach ( self::NOT_SECRET_PASS_WORDS as $word ) {
+				if ( substr( $name, -strlen( $word ) ) === $word ) {
+					$pass_word = true;
+					break;
+				}
+			}
+			if ( ! $pass_word ) {
+				return true;
+			}
 		}
 		// A name that ends in what it describes names a setting about the secret, not the secret:
 		// lost_password_endpoint, max_tokens, token_ttl, password_reset_page, secret_key_length.
@@ -994,8 +1023,35 @@ class WPVibe_CLI {
 	 */
 	public static function mask_secrets( $name, $value, &$masked = 0 ) {
 		$masked = 0;
-		return self::mask_walk( $value, self::is_secret_field( $name ), 0, $masked );
+		if ( self::$mask_deadline > 0 ) {
+			return self::mask_walk( $value, self::secret_kind( $name ), 0, $masked );
+		}
+		// No caller set a deadline (#1760): option get, the options list, content-ops and search-replace share one budget
+		// per request, so a command that masks many rows stops as one that masks one does.
+		$start = microtime( true );
+		self::mask_deadline( $start + max( 0.0, (float) apply_filters( 'wpvibe_mask_secrets_seconds', 5.0 ) - self::$mask_spent ) );
+		try {
+			return self::mask_walk( $value, self::secret_kind( $name ), 0, $masked );
+		} finally {
+			self::$mask_spent += microtime( true ) - $start;
+			self::mask_deadline( 0 );
+		}
 	}
+
+	/**
+	 * What kind of secret a name holds: 'password' (pass, passphrase, pwd: its mask shows no tail, #1749), true for
+	 * any other secret, false for none.
+	 */
+	private static function secret_kind( $name ) {
+		if ( ! self::is_secret_field( $name ) ) {
+			return false;
+		}
+		$name = strtolower( (string) $name );
+		return false !== strpos( $name, 'pass' ) || false !== strpos( $name, 'pwd' ) ? 'password' : true;
+	}
+
+	/** Seconds this request's mask_secrets() calls have walked under their own deadline (#1760). */
+	private static $mask_spent = 0.0;
 
 	/** While set, the microtime after which mask_walk() masks whatever it has not reached yet (#1752). */
 	private static $mask_deadline = 0.0;
@@ -1007,7 +1063,7 @@ class WPVibe_CLI {
 	/**
 	 * Bound mask_walk()'s work by a time (#1752): a serialized value whose objects point back to their parent is walked
 	 * again at every level up to depth 32, so one 570-byte option could run until PHP's time limit. Past the deadline
-	 * every value not yet walked is masked, so the call fails closed. 0 turns it off.
+	 * every value not yet walked is masked, so the call fails closed. 0 hands it back to mask_secrets()' own budget.
 	 */
 	public static function mask_deadline( $deadline ) {
 		self::$mask_deadline = (float) $deadline;
@@ -1026,12 +1082,12 @@ class WPVibe_CLI {
 		}
 		if ( self::$mask_tripped ) {
 			$masked++;
-			return self::secret_mask( is_scalar( $value ) ? (string) $value : '' );
+			return self::secret_mask( is_scalar( $value ) ? (string) $value : '', true );
 		}
 		if ( $depth > 32 ) {
 			if ( $secret ) {
 				$masked++;
-				return self::secret_mask( is_scalar( $value ) ? (string) $value : '' );
+				return self::secret_mask( is_scalar( $value ) ? (string) $value : '', 'password' === $secret );
 			}
 			return $value;
 		}
@@ -1039,7 +1095,9 @@ class WPVibe_CLI {
 			$out = $value;
 			foreach ( $value as $key => $item ) {
 				$before = $masked;
-				$walked = self::mask_walk( $item, $secret || ( is_string( $key ) && self::is_secret_field( $key ) ), $depth + 1, $masked );
+				$kind   = is_string( $key ) ? self::secret_kind( $key ) : false;
+				// A password's kind holds for everything under it; otherwise the nearer name decides.
+				$walked = self::mask_walk( $item, 'password' === $secret ? 'password' : ( $kind ? $kind : $secret ), $depth + 1, $masked );
 				if ( $masked > $before ) {
 					$out[ $key ] = $walked;
 				}
@@ -1065,7 +1123,7 @@ class WPVibe_CLI {
 			// A number under a secret name (a numeric PIN or key) is masked too; booleans, null, 0 and 1 are flags.
 			if ( $secret && ( is_int( $value ) || is_float( $value ) ) && 0 !== $value && 1 !== $value ) {
 				$masked++;
-				return self::secret_mask( (string) $value );
+				return self::secret_mask( (string) $value, 'password' === $secret );
 			}
 			return $value;
 		}
@@ -1074,7 +1132,7 @@ class WPVibe_CLI {
 				return $value;
 			}
 			$masked++;
-			return self::secret_mask( $value );
+			return self::secret_mask( $value, 'password' === $secret );
 		}
 		$text = trim( $value );
 		if ( '' !== $text && ( '{' === $text[0] || '[' === $text[0] ) ) {
@@ -1094,7 +1152,7 @@ class WPVibe_CLI {
 			if ( false === $decoded && 'b:0;' !== $text ) {
 				// Text that will not unserialize cannot be checked field by field, so none of it is shown.
 				$masked++;
-				return self::secret_mask( $value );
+				return self::secret_mask( $value, true );
 			}
 			$before = $masked;
 			$walked = self::mask_walk( $decoded, false, $depth + 1, $masked );
@@ -1104,12 +1162,15 @@ class WPVibe_CLI {
 		return $value;
 	}
 
-	/** The text shown instead of a secret: its length, and its last four characters when it is long enough to spare them. */
-	public static function secret_mask( $value ) {
+	/**
+	 * The text shown instead of a secret: its length, and the last four characters of a long API-key-like token (24 or
+	 * more characters with no spaces), so two keys can be told apart. Never a password's (#1749).
+	 */
+	public static function secret_mask( $value, $password = false ) {
 		$value = (string) $value;
 		$len   = strlen( $value );
 		$tail  = substr( $value, -4 );
-		if ( $len >= 16 && preg_match( '/^[\x21-\x5C\x5E-\x7E]{4}$/', $tail ) ) {
+		if ( ! $password && $len >= 24 && preg_match( '/^[\x21-\x5C\x5E-\x7E]+$/', $value ) ) {
 			return sprintf( '%s: %d characters, ending %s]', self::SECRET_MASK_MARK, $len, $tail );
 		}
 		return sprintf( '%s: %d characters]', self::SECRET_MASK_MARK, $len );
@@ -1234,7 +1295,8 @@ class WPVibe_CLI {
 	}
 
 	private function execute( $command, $confirm_write, $skip_destructive ) {
-		$this->skip_destructive = (bool) $skip_destructive;
+		$this->skip_destructive    = (bool) $skip_destructive;
+		$this->other_install_kinds = array(); // A table can be created or renamed between two commands.
 		$command = trim( $command );
 		if ( strpos( $command, 'wp ' ) === 0 ) {
 			$command = substr( $command, 3 );

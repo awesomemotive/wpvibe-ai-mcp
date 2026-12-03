@@ -168,6 +168,8 @@ class WPVibe_Draft_Lock {
 
 	/** Register source first; a failed write leaves a conflict, never an editable partial draft. */
 	public static function register( $draft, $source ) {
+		// A new draft starts with no record of the live theme's files; create_draft_theme writes its own (#1732).
+		delete_option( 'wpvibe_draft_source_files' );
 		update_option( 'wpvibe_draft_source', $source );
 		if ( get_option( 'wpvibe_draft_source' ) !== $source ) {
 			return self::record_write_failed();

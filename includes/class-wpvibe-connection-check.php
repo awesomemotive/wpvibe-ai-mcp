@@ -9,6 +9,24 @@ class WPVibe_Connection_Check {
 	const ENDPOINT = 'https://mcp.wpvibe.ai/connection/preflight';
 	const SNAPSHOT = 'wpvibe_connection_check_snapshot';
 
+	// The challenge is a non-autoloaded option, not a transient (#1333): with an object-cache drop-in a transient lives only in
+	// that cache, and a host whose PHP workers don't share it loses the challenge between the check's requests. A persistent
+	// cache may still hold another request's older copy, so each read goes to the database. Anyone can call the public route,
+	// so it reads the row itself and never writes the site-wide notoptions list: emptying that list sends every missing-option
+	// lookup to the database, and writing back this request's copy can mark an option another request just saved as missing.
+	private static function active_challenge() {
+		global $wpdb;
+		wp_cache_delete( self::CHALLENGE, 'options' );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$raw    = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", self::CHALLENGE ) ); // nosemgrep: direct-db-query
+		$active = null === $raw ? false : maybe_unserialize( $raw );
+		return is_array( $active ) && ! empty( $active['expires'] ) && $active['expires'] > time() ? $active : false;
+	}
+
+	private static function store_challenge( $active ) {
+		update_option( self::CHALLENGE, $active, false );
+	}
+
 	public static function last_result() {
 		$snapshot = get_option( self::SNAPSHOT, array() );
 		return is_array( $snapshot ) && ( $snapshot['site'] ?? '' ) === site_url() && ( $snapshot['user'] ?? 0 ) === get_current_user_id() && in_array( $snapshot['state'] ?? '', array( 'done', 'attention' ), true ) && ! empty( $snapshot['checkedAt'] ) && isset( $snapshot['reports'] ) && is_array( $snapshot['reports'] ) ? $snapshot : null;
@@ -33,8 +51,8 @@ class WPVibe_Connection_Check {
 	public static function challenge_response() {
 		// LiteSpeed Cache ignores Cache-Control on REST responses and would serve an older run's challenge.
 		do_action( 'litespeed_control_set_nocache', 'wpvibe connection check' );
-		$active = get_transient( self::CHALLENGE );
-		if ( ! is_array( $active ) || empty( $active['expires'] ) || $active['expires'] <= time() ) {
+		$active = self::active_challenge();
+		if ( ! $active ) {
 			return new WP_Error( 'rest_no_route', 'No connection check is running.', array( 'status' => 404 ) );
 		}
 		$response = new WP_REST_Response( array( 'challenge' => $active['challenge'], 'plugin' => 'wpvibe' ) );
@@ -75,8 +93,8 @@ class WPVibe_Connection_Check {
 		if ( ! self::authorized( $nonce ) ) {
 			return new WP_Error( 'forbidden', __( 'Not allowed.', 'vibe-ai' ), array( 'status' => 403 ) );
 		}
-		$pending = get_transient( self::CHALLENGE );
-		if ( ! is_array( $pending ) || ! is_string( $challenge ) || ! hash_equals( $pending['challenge'], $challenge ) || (int) $pending['user'] !== get_current_user_id() ) {
+		$pending = self::active_challenge();
+		if ( ! $pending || ! is_string( $challenge ) || ! hash_equals( $pending['challenge'], $challenge ) || (int) $pending['user'] !== get_current_user_id() ) {
 			return new WP_Error( 'no_check', __( 'Run Check site connectivity again.', 'vibe-ai' ), array( 'status' => 400 ) );
 		}
 		$report = array( 'site' => site_url(), 'checkedAt' => gmdate( 'c' ), 'checks' => array(
@@ -92,7 +110,7 @@ class WPVibe_Connection_Check {
 			$report['checks'][] = array_merge( array( 'stage' => 'Application Passwords for REST requests', 'status' => 'failed' ), WPVibe_App_Password_Policy::rest_off_text() );
 		}
 		$pending['self'] = $report;
-		set_transient( self::CHALLENGE, $pending, max( 1, (int) $pending['expires'] - time() ) );
+		self::store_challenge( $pending );
 		return $report;
 	}
 
@@ -129,7 +147,7 @@ class WPVibe_Connection_Check {
 		$challenge = bin2hex( random_bytes( 32 ) );
 		set_transient( self::COOLDOWN, time() + 60, 60 );
 		$report = self::local_report();
-		set_transient( self::CHALLENGE, array( 'challenge' => $challenge, 'expires' => time() + 120, 'user' => get_current_user_id(), 'used' => false, 'report' => $report ), 120 );
+		self::store_challenge( array( 'challenge' => $challenge, 'expires' => time() + 120, 'user' => get_current_user_id(), 'used' => false, 'report' => $report ) );
 		return array( 'challenge' => $challenge, 'site_url' => site_url(), 'report' => $report );
 	}
 
@@ -364,12 +382,12 @@ class WPVibe_Connection_Check {
 		if ( ! self::authorized( $nonce ) ) {
 			return new WP_Error( 'forbidden', __( 'Refresh this page and sign in as a WordPress administrator to run the check.', 'vibe-ai' ), array( 'status' => 403 ) );
 		}
-		$active = get_transient( self::CHALLENGE );
-		if ( ! is_string( $challenge ) || ! is_array( $active ) || $active['expires'] <= time() || $active['user'] !== get_current_user_id() || ! empty( $active['used'] ) || ! hash_equals( $active['challenge'], $challenge ) ) {
+		$active = self::active_challenge();
+		if ( ! is_string( $challenge ) || ! $active || $active['user'] !== get_current_user_id() || ! empty( $active['used'] ) || ! hash_equals( $active['challenge'], $challenge ) ) {
 			return new WP_Error( 'check_expired', __( 'This check expired or already ran. Wait one minute, then run a new connection check.', 'vibe-ai' ), array( 'status' => 409 ) );
 		}
 		$active['used'] = true;
-		set_transient( self::CHALLENGE, $active, max( 1, $active['expires'] - time() ) );
+		self::store_challenge( $active );
 		$response = wp_remote_post( self::ENDPOINT, array(
 			'timeout' => 25, 'redirection' => 0, 'limit_response_size' => 262144,
 			'headers' => array( 'Content-Type' => 'application/json', 'Accept' => 'application/json' ),

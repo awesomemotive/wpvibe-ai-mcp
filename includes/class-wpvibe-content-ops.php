@@ -333,8 +333,46 @@ class WPVibe_Content_Ops {
 		return $this->edit_many( $type, $args, $edits, true );
 	}
 
+	/**
+	 * A WPForms form's JSON with its secret-named settings masked (a webhook token, a payment key), as db query masks the
+	 * row (#1897, #1917). The stored text comes back unchanged when nothing is masked. Decoded as objects, so the form's
+	 * id-keyed field map and empty objects keep their shape. A form that doesn't parse (a corrupted one) is masked whole:
+	 * its secrets can't be told apart from the rest.
+	 */
+	private static function masked_form_content( $content ) {
+		$data = json_decode( (string) $content );
+		if ( ! is_object( $data ) && ! is_array( $data ) ) {
+			return (string) WPVibe_CLI::mask_secrets( 'secret', (string) $content );
+		}
+		$masked = 0;
+		$data   = WPVibe_CLI::mask_secrets( '', $data, $masked );
+		return $masked ? (string) wp_json_encode( $data ) : (string) $content;
+	}
+
+	/**
+	 * A WPForms form is JSON in post_content that only WPForms' own save validates: a raw edit can leave it unparseable
+	 * and off the page, and would skip WPForms' MCP write switch (#1753). Reads stay open; writes go through its abilities.
+	 * This holds while WPForms is inactive too: its post type is then unregistered, and core lets anyone with
+	 * edit_others_posts edit the form, including its notification recipients.
+	 */
+	private static function wpforms_write_error( $type, $args ) {
+		$post_id = (int) ( $args['post_id'] ?? 0 );
+		if ( 'post' !== $type || $post_id <= 0 || 'wpforms' !== get_post_type( $post_id ) ) {
+			return null;
+		}
+		return new WP_Error(
+			'wpforms_form_write_refused',
+			__( 'Nothing was changed. A WPForms form is changed only through WPForms\' own abilities, because a direct edit of its stored JSON skips WPForms\' validation and can take the form off the page. Use discover_abilities for the wpforms/ abilities (update-field, add-field, update-form-settings). If one answers wpforms_writes_disabled, follow that error. If WPForms is inactive or this version has no such abilities, ask the user to activate or update WPForms, or make the change in the form builder. content/search can still read this form.', 'vibe-ai' ),
+			WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403, 'post_type' => 'wpforms' ) )
+		);
+	}
+
 	private function edit_many( $type, $args, $edits, $batch ) {
-		$args    = self::resolve_field_alias( $type, $args );
+		$args      = self::resolve_field_alias( $type, $args );
+		$form_stop = self::wpforms_write_error( $type, $args );
+		if ( $form_stop ) {
+			return $form_stop;
+		}
 		$current = $this->load( $type, $args );
 		if ( is_wp_error( $current ) ) {
 			return $current;
@@ -736,7 +774,13 @@ class WPVibe_Content_Ops {
 				if ( ! get_post( $post_id ) ) {
 					return new WP_Error( 'not_found', __( 'Post not found.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'not_found', false, array( 'status' => 404 ) ) );
 				}
-				return (string) get_post_field( $field, $post_id, 'raw' );
+				$value = (string) get_post_field( $field, $post_id, 'raw' );
+				// Search and edit see a Customizer draft as post get shows it (#1781), and a WPForms form's JSON as db query
+				// shows its row (#1917); edit refuses every form write before this (wpforms_write_error).
+				if ( 'wpforms' === get_post_type( $post_id ) && 'post_content' === $field ) {
+					return self::masked_form_content( $value );
+				}
+				return 'customize_changeset' === get_post_type( $post_id ) ? WPVibe_CLI::mask_changeset_content( $value ) : $value;
 
 			case 'meta':
 				$post_id = (int) ( $args['post_id'] ?? 0 );
@@ -1214,6 +1258,10 @@ class WPVibe_Content_Ops {
 				$code_post = WPVibe_Code_Snippet::code_post_write_error( '', (int) $args['post_id'] );
 				if ( $code_post ) {
 					return $code_post;
+				}
+				// load() masked a Customizer draft's secrets; an edit still carrying the mask would store it over them (#1781).
+				if ( 'customize_changeset' === get_post_type( (int) $args['post_id'] ) && WPVibe_CLI::holds_secret_mask( $updated ) ) {
+					return new WP_Error( 'secret_masked', WPVibe_CLI::secret_mask_meta_refusal( (string) $args['field'] ), WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403 ) ) );
 				}
 				$stripped = self::kses_strip_error( $args['field'], $updated );
 				if ( $stripped ) {

@@ -4,11 +4,11 @@ Tags: mcp, claude, chatgpt, ai-assistant, mcp-server
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.24.3
+Stable tag: 1.25.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-MCP server for WordPress. Connect Claude, ChatGPT, Cursor or any MCP client to manage content, themes and settings, with approvals.
+MCP server for WordPress from wpvibe.ai. Connect Claude, ChatGPT, Cursor or any MCP client to manage your site, with approvals.
 
 == Description ==
 
@@ -162,6 +162,10 @@ WPVibe does not sell your data. Third-Party Services above lists the services th
 
 WPVibe limits what can go wrong. Your AI acts with the permissions of the WordPress user who connected. Theme edits happen in a draft copy, inside a path sandbox, with a file type allowlist and a PHP syntax check, and publishing keeps a backup of the previous theme you can restore. Commands run from a fixed allowlist. Destructive operations pause for your approval with a dry-run preview, unless an Administrator turns approvals off in wp-admin, and each one is recorded in the Approval Log. Deletes go to the trash wherever WordPress keeps one; a forced permanent delete of a post pauses for approval.
 
+= What happens to my theme backups if I uninstall WPVibe? =
+
+Uninstalling WPVibe removes its theme backups (the kept copies too), its draft theme folders, and the leftover WPVibe folders in your themes folder. A folder a site uses as its theme or parent theme stays, as do the folders of a theme whose interrupted publish or restore could not be put right, and a theme folder WPVibe set aside goes back in place when that theme's own folder is missing.
+
 = Does WPVibe work with Elementor and other page builders? =
 
 Yes. Elementor, Bricks, Breakdance and Beaver Builder pages are saved through each builder's own save code, and Elementor Pro theme builder templates are supported too. SeedProd pages are saved through the SeedProd builder itself. Divi, Gutenberg, Kadence, GeneratePress, Astra and Blocksy have built-in guides for your AI. See "What your AI can do" above.
@@ -183,6 +187,38 @@ Yes. Connected sites are unlimited on every plan, including the free plan. Conne
 No. You ask in plain words and your AI does the work, including writing theme code.
 
 == Changelog ==
+
+= 1.25.0 =
+* Feature: On sites running WP 2FA 4.3 or later, the WPVibe settings page now says when WPVibe's Application Passwords may log in without a second factor, and the site owner can turn that exception off, or back on, with one button. On a multisite network, only a network administrator can turn it back on.
+* Feature: Beaver Builder pages keep the layout a save or merge replaces as a revision, and your AI can put it back.
+* Feature: When your AI opens a page, it learns whether live reload is on for the connected account.
+* Fix: Administrators can find and read WPForms forms through WPVibe again. Changes to a form go through WPForms' own abilities, so a direct edit can't break the form or skip WPForms' switch for AI changes, including while WPForms is inactive.
+* Fix: Check site connectivity no longer ends with "This check expired or already ran" on hosts whose object cache isn't shared between PHP workers.
+* Fix: A database query that stops early on an error no longer leaves its transaction open.
+* Fix: An Elementor save that Elementor refuses now reports an error, instead of success with nothing saved.
+* Fix: Uploading media says when the site's storage is full or its temporary folder can't be written, instead of blaming the URL.
+* Fix: Your AI can edit Additional CSS with the same rights the Customizer asks for, and the CSS stays where the Customizer keeps it.
+* Fix: A database query refused for its quoting, character set or trailing comment says which, with advice, instead of "Multiple SQL statements".
+* Fix: On the Themes screen, a WPVibe draft theme no longer shows Activate and Live Preview buttons that do nothing, and a note says what it is.
+* Fix: Restoring a theme says when what came back is a leftover folder rather than a publish's backup.
+* Fix: Restoring a theme backup on a server with PHP's openssl_decrypt or hash_hkdf turned off says the backup can't be read on that server, instead of calling it damaged.
+* Fix: Listing files in a wp-content folder that doesn't exist names the folders that are there, so your AI can find the right path.
+* Fix: Search and replace no longer repeats a replacement inside a value whose objects point back to each other.
+* Hardening: Database queries hide the secrets in another WordPress install's options and users tables when two sites share one database, as they already do for this site's own tables, and refuse to read those tables in another database.
+* Hardening: Database queries hide Wordfence's keys, WooCommerce webhook secrets and saved payment tokens.
+* Hardening: Theme mod reads and user, post and term meta reads hide the same secrets that option reads hide, and so do database queries on post meta.
+* Hardening: Customizer drafts show their theme mod and option secrets masked, as theme mod and option reads do, and an edit that carries the mask back is refused.
+* Hardening: Reading a term's meta with an empty or "0" key asks for a key instead of returning all of the term's meta.
+* Hardening: On sites running WP 2FA 4.3 or later, WPVibe applies WP 2FA's block on API logins itself when another plugin looks up the user early, so an Application Password that isn't WPVibe's is refused for a user with two-factor login.
+* Hardening: Publishing a draft theme stops the first time if the live theme changed since the draft was made, so those changes aren't overwritten unnoticed.
+* Hardening: Theme commands take exact folder names only, refuse paths, and won't delete a theme holding a symlink or a folder the live theme uses.
+* Hardening: Deleting a post meta value with --force and an empty value waits for approval, like deleting every row.
+* Hardening: Search and replace refuses to rename an option into or out of a secret name.
+* Hardening: Secret masks show none of a password, and also cover camelCase names, passphrases, credentials, auth codes and case-sensitive database collations.
+* Hardening: Theme backups no longer take in zips from the old plain backup folder, and a leftover backup kept beside a complete one can no longer be renamed into one a restore picks.
+* Hardening: Hiding secrets in option reads, option lists and search and replace shares one time limit per request, so options with deeply nested values can't stall the site.
+* Hardening: Theme publish, rollback and restore messages name theme folders from wp-content/ instead of the full server path.
+* Hardening: Searching a WPForms form's content hides its secret settings, such as webhook tokens and payment keys, as database queries do.
 
 = 1.24.3 =
 * Fix: Publishing a draft theme no longer runs into the host's time limit on servers without PHP's sodium extension. Theme backups there are now encrypted with OpenSSL, which takes well under a second for most themes instead of up to minutes. On those servers, large backups made by older versions can still be slow to restore, and a backup made by 1.24.3 can't be restored after downgrading to an older version.
@@ -309,41 +345,6 @@ No. You ask in plain words and your AI does the work, including writing theme co
 * Fix: Post meta and user meta writes follow WP-CLI's --format option. JSON text stored by plugins such as SeedProd and Elementor stays text instead of being turned into an array, and --format=json or --format=plaintext picks either one.
 * Fix: User meta saved through WPVibe keeps escaped quotes, so JSON text in user meta stays valid.
 * Improvement: option pluck supports --format=json, so your AI can tell true, 1 and "1" apart. Undoing an Astra setting change uses it.
-
-= 1.20.5 =
-* Security: User meta changes that need your approval can no longer be slipped past it with a key the database treats as the same as a protected one (for example a different letter case, an accent or a hidden character). Keys like that are refused, and a write is refused whenever WPVibe cannot confirm which stored key it would touch. Thanks to Mahesh Bohara (https://github.com/maheshbohara) for reporting it.
-* Improvement: WPVibe's own updates are safer. An update waits while WordPress is running its own background updates, a failed or rolled-back update is always reported as failed (with the reason when the site could not reach itself to check the new version), maintenance mode is cleared if an update is interrupted, and WPVibe records a note whenever it had to switch itself back on.
-* Fix: Approved database writes no longer fail with "Multiple SQL statements" when a quoted value contains a semicolon, such as serialized data or CSS. Anything the check cannot read with certainty is still refused.
-* Fix: When another plugin or theme crashes while WPVibe saves an edit, administrators see the PHP error with its file, line and the plugin or theme it came from, instead of WordPress's bare "critical error". Your AI is told to check whether the change was saved rather than send the same edit again.
-* Fix: An upload your site refuses because of its file type (for example an SVG blocked by an SVG plugin) is reported as an unsupported file type with the site's own message, not as a disk error, so your AI stops retrying it.
-* Fix: Menu changes no longer fail on sites whose plugins look up the admin screen when a menu is saved (for example Ocean Extra).
-* Fix: The plugin page now names the right Wordfence screen (All Options, Brute Force Protection) for the setting that turns off application passwords.
-* Fix: Astra child themes are recognized in the dashboard widget and when WPVibe picks the right Astra tools.
-* Improvement: When a site refuses WPVibe's sign-in, the connection check reports a few more facts about why (whether the server passed the credentials through and whether WordPress's application password check ran), never the credentials themselves.
-
-= 1.20.4 =
-* Fix: When WPVibe updates itself, it stays switched on. Before, an update WPVibe ran on its own (from your AI or a fleet job) could leave the plugin deactivated until someone turned it back on. The update now runs the way WordPress's own background updates do, so WordPress also checks the new version for errors and restores the previous one if it would break the site.
-* Improvement: Beaver Builder pages save on Beaver Builder versions before 2.6. When a save hits a PHP error, administrators see the error with its file and line, and a page the failed save created is removed.
-* Feature: Bricks header and footer templates built through WPVibe now show on the site. Before, they were saved where Bricks does not read them.
-* Improvement: Other plugins can log WPVibe's activity: the new `wpvibe_operation_executed` action fires each time an approved operation runs, with the command and the preview you approved.
-* Fix: WPVibe's SeedProd-only login route no longer appears in the plugin's route list, so AI agents stop calling it on sites without SeedProd.
-* Improvement: WPVibe can turn off a WPCode snippet it created, with no approval needed, because turning it off loses nothing and you can turn it back on in WPCode. It can also delete one of its own snippets after you approve it on the approval page (or at once, if you turned on "Dangerously bypass approvals"). A deleted snippet goes to the trash in WPCode, where you can restore it. WPVibe never turns off or deletes snippets you created, and it does not delete one of its own snippets after you changed its code. Turning a snippet off also stops it running when it was moved to the trash while still on, and clears the page caches WPVibe supports.
-* Fix: Draft theme previews work on sites that use the SeedProd Website Builder. Before, the preview showed the live SeedProd site instead of the draft. The preview and the publish result say that the live site keeps showing the SeedProd site until the Website Builder is turned off.
-* Fix: Preview pages tell hosts, caching plugins and CDNs not to cache them, so a page cache no longer serves a stale preview after an edit.
-
-= 1.20.3 =
-* Fix: Approved database writes that are long (over about 8 KB) and wrapped in double quotes no longer fail with a syntax error on some hosts.
-* Fix: File listings with a name pattern such as *.php now find matching files in every folder, and a pattern used with a folder now matches inside that folder. Before, *.php found only top-level files, and with a folder it found nothing.
-* Fix: Saved Site Editor changes on the live theme no longer override a published draft theme by default. Publishing sets aside the live theme's saved global styles, and its saved templates and template parts that the draft also has. Set-aside changes are kept and can be brought back, and you can ask to keep them instead. Changes saved in the Site Editor during the preview now go live with the theme, unless you keep a live change with the same name. Deleting a draft sets its saved changes aside too.
-* Feature: The preview and the publish result warn when the theme's folder name belongs to a theme on WordPress.org, because a WordPress.org update could replace a custom theme. Adding "Update URI: false" to style.css stops this.
-
-= 1.20.2 =
-* Fix: Live reload puts much less load on your server. It checks for changes every five seconds instead of every two and a half. When a check times out, every open tab of the site stops checking, so it cannot tie up the server's PHP workers; reload the page after five minutes to turn live reload back on.
-* Fix: When an approved database change fails, the Approval Log now records the error message instead of an empty result, and the change is labelled as a write.
-
-= 1.20.1 =
-* Improvement: Claude users can add WPVibe from Claude's connectors directory. The "Add to Claude" button on the WPVibe settings page and a new link in the dashboard widget open the listing. The server address is still there for Claude Code, Cursor and other clients.
-* Hardening: Turning on white label mode always asks for approval, even when "Dangerously bypass approvals" is on. White label hides the Approval Log, so a person confirms it each time. Sites that already use white label are not affected.
 
 = Older versions =
 WP.org caps the changelog at 5,000 words. For the full release history back to 1.0.0, see https://wpvibe.ai/changelog/

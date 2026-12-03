@@ -24,6 +24,7 @@ class WPVibe_Admin {
 		add_action( 'admin_init', array( $this, 'maybe_redirect_after_activation' ) );
 		add_action( 'admin_post_wpvibe_white_label', array( $this, 'handle_white_label_save' ) );
 		add_action( 'admin_post_wpvibe_app_passwords', array( $this, 'handle_app_password_policy' ) );
+		add_action( 'admin_post_wpvibe_wp2fa_exception', array( $this, 'handle_wp2fa_exception' ) );
 		register_activation_hook( WPVIBE_PLUGIN_DIR . 'vibe-ai.php', array( $this, 'on_activate' ) );
 	}
 
@@ -70,6 +71,25 @@ class WPVibe_Admin {
 		delete_option( WPVibe_App_Password_Policy::REST_OFF );
 		delete_transient( WPVibe_Connection_Check::COOLDOWN );
 		wp_safe_redirect( admin_url( 'admin.php?page=vibe-ai&wpvibe_recheck=1' ) );
+		exit;
+	}
+
+	public function handle_wp2fa_exception() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'vibe-ai' ), 403 );
+		}
+		check_admin_referer( 'wpvibe_wp2fa_exception' );
+		// On a network, letting WPVibe's password past WP 2FA again goes past the network's 2FA policy, so it is the network
+		// administrator's call; any site's administrator can still turn the exception off (#1918).
+		if ( ! empty( $_POST['enable'] ) && ! WPVibe_App_Password_Policy::can_restore_wp2fa_exception() ) {
+			wp_die( esc_html__( 'On a network, only a network administrator can let WPVibe past WP 2FA again.', 'vibe-ai' ), 403 );
+		}
+		if ( empty( $_POST['enable'] ) ) {
+			update_option( WPVibe_App_Password_Policy::WP2FA_OFF, 1, true );
+		} else {
+			delete_option( WPVibe_App_Password_Policy::WP2FA_OFF );
+		}
+		wp_safe_redirect( admin_url( 'admin.php?page=vibe-ai' ) );
 		exit;
 	}
 
@@ -326,6 +346,21 @@ class WPVibe_Admin {
 								</form>
 								<?php endif; ?>
 							</div>
+							<?php endif; ?>
+							<?php if ( WPVibe_App_Password_Policy::wp2fa_blocks_api_logins() ) : ?>
+							<small class="wpvibe-step-hint"><?php echo esc_html( WPVibe_App_Password_Policy::wp2fa_exception_note() ); ?></small>
+							<?php if ( ! get_option( WPVibe_App_Password_Policy::WP2FA_OFF ) || WPVibe_App_Password_Policy::can_restore_wp2fa_exception() ) : ?>
+							<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="wpvibe-inline-form">
+								<input type="hidden" name="action" value="wpvibe_wp2fa_exception" />
+								<?php wp_nonce_field( 'wpvibe_wp2fa_exception' ); ?>
+								<?php if ( get_option( WPVibe_App_Password_Policy::WP2FA_OFF ) ) : ?>
+								<input type="hidden" name="enable" value="1" />
+								<button type="submit" class="wpvibe-btn wpvibe-btn--secondary"><?php esc_html_e( 'Let WPVibe past WP 2FA', 'vibe-ai' ); ?></button>
+								<?php else : ?>
+								<button type="submit" class="wpvibe-btn wpvibe-btn--secondary"><?php esc_html_e( 'Apply WP 2FA to WPVibe', 'vibe-ai' ); ?></button>
+								<?php endif; ?>
+							</form>
+							<?php endif; ?>
 							<?php endif; ?>
 							<div id="wpvibe-connection-overview"></div>
 							<div id="wpvibe-check-results"></div>

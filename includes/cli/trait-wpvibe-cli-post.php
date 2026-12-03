@@ -63,6 +63,32 @@ trait WPVibe_CLI_Post {
 	}
 
 
+	/**
+	 * A Customizer draft's JSON as theme mod get and option get show its values (#1781): each setting's value is masked by
+	 * the parts of its id (the theme mod after `theme::`, the option name and each `[key]`), and its type and dates stay
+	 * readable. The stored text comes back unchanged when nothing is masked; text that isn't such JSON is masked whole-walk.
+	 */
+	public static function mask_changeset_content( $content ) {
+		$data = json_decode( (string) $content, true );
+		if ( ! is_array( $data ) ) {
+			return (string) self::mask_secrets( '', (string) $content );
+		}
+		$masked = 0;
+		foreach ( $data as $id => $setting ) {
+			if ( ! is_array( $setting ) || ! array_key_exists( 'value', $setting ) ) {
+				continue;
+			}
+			foreach ( preg_split( '/::|\[|\]/', (string) $id, -1, PREG_SPLIT_NO_EMPTY ) as $part ) {
+				$count            = 0;
+				$setting['value'] = self::mask_secrets( $part, $setting['value'], $count );
+				$masked          += $count;
+			}
+			$data[ $id ] = $setting;
+		}
+		// As WordPress stores a changeset (WP_Customize_Manager::save_changeset_post()).
+		return $masked ? (string) wp_json_encode( $data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT ) : (string) $content;
+	}
+
 	private function handle_post_get( $positional, $flags ) {
 		if ( empty( $positional[0] ) ) {
 			return $this->error_result( __( 'Post ID required.', 'vibe-ai' ) );
@@ -76,6 +102,10 @@ trait WPVibe_CLI_Post {
 		$has_explicit_fields = ! empty( $flags['fields'] );
 
 		$content = $post->post_content;
+		// A Customizer draft holds theme mod and option values as JSON: they read as theme mod get and option get show them (#1781).
+		if ( 'customize_changeset' === $post->post_type ) {
+			$content = self::mask_changeset_content( $content );
+		}
 		if ( ! $has_explicit_fields && strlen( $content ) > 500 ) {
 			$content = mb_substr( $content, 0, 500 ) . "\n[truncated — use --fields=post_content for full content]";
 		}
@@ -128,7 +158,7 @@ trait WPVibe_CLI_Post {
 
 		// Single key mode.
 		if ( ! empty( $positional[1] ) ) {
-			$value = get_post_meta( $post_id, $positional[1], true );
+			$value = self::meta_read_value( (string) $positional[1], get_post_meta( $post_id, $positional[1], true ) );
 			return array(
 				'exit_code' => 0,
 				'stdout'    => is_scalar( $value ) ? (string) $value : wp_json_encode( $value, JSON_PRETTY_PRINT ),
@@ -156,7 +186,7 @@ trait WPVibe_CLI_Post {
 				$results[] = array(
 					'post_id'    => $post_id,
 					'meta_key'   => $key,
-					'meta_value' => $value,
+					'meta_value' => self::meta_read_value( (string) $key, $value ),
 				);
 			}
 		}
@@ -381,12 +411,17 @@ trait WPVibe_CLI_Post {
 		if ( is_array( $term ) ) {
 			return $term;
 		}
-		$key     = (string) $positional[1];
+		$key = (string) $positional[1];
+		// get_term_meta() returns every key for a falsy key ('' or '0'), which no per-key check below would see (#1807).
+		if ( ! $key ) {
+			return $this->error_result( __( 'A meta key is required: an empty or "0" key is not a single key. To see this term\'s keys, run `term meta list <term-id>`.', 'vibe-ai' ) );
+		}
 		$allowed = $this->meta_read_permission( 'term', (int) $term->term_id, $key );
 		if ( true !== $allowed ) {
 			return $allowed;
 		}
 		$value = get_term_meta( (int) $term->term_id, $key, true );
+		$value = '' === $value ? $value : self::meta_read_value( $key, $value );
 		if ( '' === $value ) {
 			// Upstream exits 1 with no output; say why.
 			/* translators: 1: meta key, 2: term ID */
@@ -449,7 +484,7 @@ trait WPVibe_CLI_Post {
 				$rows[] = array(
 					'term_id'    => $term_id,
 					'meta_key'   => (string) $key,
-					'meta_value' => empty( $flags['unserialize'] ) ? $value : maybe_unserialize( (string) $value ),
+					'meta_value' => self::meta_read_value( (string) $key, empty( $flags['unserialize'] ) ? $value : maybe_unserialize( (string) $value ) ),
 				);
 			}
 		}
@@ -861,7 +896,7 @@ trait WPVibe_CLI_Post {
 	 * post types they have no business touching.
 	 *
 	 * @param string      $post_type  Slug.
-	 * @param string      $action     'create' | 'update' | 'delete'.
+	 * @param string      $action     'create' | 'update' | 'delete', or 'edit' for post update's own fields.
 	 * @param int|null    $post_id    Required for update + delete.
 	 * @param string|null $new_status post_status the request is moving toward (publish triggers the publish_posts check).
 	 * @return true|WP_Error
@@ -884,6 +919,23 @@ trait WPVibe_CLI_Post {
 					__( 'You do not have permission to create %s.', 'vibe-ai' ),
 					$pt_obj->labels->name
 				), WPVibe_Error_Contract::data( 'capability_cpt_mapping', false, array( 'status' => 403, 'post_type' => $post_type, 'capability' => $pt_obj->cap->create_posts ) ) );
+			}
+		} elseif ( 'edit' === $action && 'custom_css' === $post_type ) {
+			// Additional CSS, its post fields only: core maps custom_css's edit_post to a primitive edit_css no role has. Its
+			// own editors (the Customizer, global styles) need edit_theme_options and the edit_css meta cap, as content/edit
+			// asks (#1722, #1783). Its meta keeps the checks below.
+			foreach ( array( 'edit_theme_options', 'edit_css' ) as $cap ) {
+				if ( ! current_user_can( $cap ) ) {
+					return new WP_Error(
+						'wpvibe_missing_capability',
+						sprintf(
+							/* translators: %s: WordPress capability name */
+							__( 'Editing this site\'s Additional CSS needs the WordPress capabilities edit_theme_options and edit_css, as WordPress\'s own Customizer does, and the connected account lacks "%s". An Administrator has both on a single site; on multisite only network super admins have edit_css, and nobody has it when DISALLOW_UNFILTERED_HTML is set.', 'vibe-ai' ),
+							$cap
+						),
+						WPVibe_Error_Contract::data( 'capability_role', false, array( 'status' => 403, 'capability' => $cap, 'post_type' => 'custom_css' ) )
+					);
+				}
 			}
 		} else {
 			if ( ! current_user_can( 'edit_post', $post_id ) ) {
@@ -1063,7 +1115,18 @@ trait WPVibe_CLI_Post {
 			if ( isset( $fields['meta_input'] ) && in_array( 'revision', array( $post->post_type, $fields['post_type'] ?? '' ), true ) ) {
 				return $this->meta_input_revision_refusal();
 			}
-			$cap_check = $this->check_post_caps( $post->post_type, 'update', $post_id, $fields['post_status'] ?? null );
+			// The Additional CSS post's own check is for its CSS: moving it into another post type would skip that type's.
+			if ( 'custom_css' === $post->post_type && isset( $fields['post_type'] ) && 'custom_css' !== $fields['post_type'] ) {
+				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => __( 'The Additional CSS post stays a custom_css post: its post type is not changed here. Nothing was changed.', 'vibe-ai' ) );
+				continue;
+			}
+			// post get shows a changeset's secrets masked: content carrying the mask would store it over them (#1781).
+			if ( 'customize_changeset' === $post->post_type && isset( $fields['post_content'] ) && self::holds_secret_mask( $fields['post_content'] ) ) {
+				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => self::secret_mask_meta_refusal( 'post_content' ) );
+				continue;
+			}
+			// 'edit': a change to the post's own fields, which an Additional CSS post checks its own way.
+			$cap_check = $this->check_post_caps( $post->post_type, 'edit', $post_id, $fields['post_status'] ?? null );
 			if ( is_wp_error( $cap_check ) ) {
 				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => $cap_check->get_error_message() );
 				continue;
@@ -1414,6 +1477,18 @@ trait WPVibe_CLI_Post {
 			return is_object( $term ) && isset( $term->taxonomy ) ? (string) $term->taxonomy : '';
 		}
 		return 'user';
+	}
+
+	/**
+	 * A meta value as a read shows it (#1746): masked whole under a secret name (is_secret_field), as stored otherwise.
+	 * Builder layouts stay as stored, and nothing inside a value is walked: a form widget's api_key inside a layout,
+	 * masked, could not be written back (#1690), which would break builder edits of that page.
+	 */
+	private static function meta_read_value( $key, $value ) {
+		if ( self::is_builder_layout_meta( $key ) || ! self::is_secret_field( $key ) ) {
+			return $value;
+		}
+		return self::mask_secrets( $key, $value );
 	}
 
 	/** Builder layout keys: the builder filters their HTML on its own save, so a raw write needs unfiltered_html. */
