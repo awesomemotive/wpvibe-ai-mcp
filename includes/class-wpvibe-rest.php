@@ -1855,6 +1855,23 @@ class WPVibe_REST {
 			return $response;
 		}
 
+		// A server password in front of the site answers its own fetch too (#2006): its 401 page, with a Basic or Digest
+		// challenge (WordPress and its plugins send neither), is not the page. 424, not 401: the Worker reads a 401 from
+		// this route as its own sign-in failing.
+		$status = (int) wp_remote_retrieve_response_code( $response );
+		if ( 401 === $status && preg_match( '/^\s*(basic|digest)\b/i', implode( ',', (array) wp_remote_retrieve_header( $response, 'www-authenticate' ) ) ) ) {
+			return new WP_Error(
+				'wpvibe_loopback_denied',
+				sprintf(
+					/* translators: 1: HTTP status, 2: URL */
+					__( 'A server password (HTTP Basic Auth) answered the site\'s own fetch of %2$s with HTTP %1$d, so the page was not read. Allowing the server\'s own IP at that password lets the site read its pages.', 'vibe-ai' ),
+					$status,
+					self::loopback_url( $path )
+				),
+				WPVibe_Error_Contract::data( 'host_environment', false, array( 'status' => 424, 'loopback_status' => $status ) )
+			);
+		}
+
 		$html = wp_remote_retrieve_body( $response );
 
 		return rest_ensure_response( array(

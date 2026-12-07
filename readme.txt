@@ -4,7 +4,7 @@ Tags: mcp, claude, chatgpt, ai-assistant, mcp-server
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.25.0
+Stable tag: 1.25.1
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -188,6 +188,21 @@ No. You ask in plain words and your AI does the work, including writing theme co
 
 == Changelog ==
 
+= 1.25.1 =
+* Security: Turning a plugin on through WPVibe now waits for your approval, whether it's installed with --activate, reinstalled with --force --activate, or activated afterwards with plugin activate. An approval for plugin activate covers only the version it showed. Thanks to 7ASecurity for the report.
+* Fix: Administrators can read Advanced Product Fields' product settings through WPVibe again. Post meta reads now accept anyone who can edit the post.
+* Fix: Search and replace on tables with a two-column key no longer stops early when many rows match only inside a secret.
+* Fix: The search and replace preview reads large page-builder values in smaller batches, so very large rows no longer end it with a server error.
+* Fix: Search and replace skips a stored value that refers to itself, rather than walking it until the server times out.
+* Fix: Reading a page's HTML on a site behind a server password now reports the password rather than returning its login page as the page.
+* Hardening: Reading a WPForms form or one of its revisions hides the form's secret settings, such as webhook tokens and payment keys, and an update that carries the mask back is refused.
+* Hardening: Database queries hide the content of a WPForms form whose settings hold a secret.
+* Hardening: Database queries hide Wordfence Login Security's two-factor secrets and recovery codes, and another WordPress install's post meta when two sites share one database.
+* Hardening: Content search and edit on post meta hide a secret-named value, as post meta reads do, and refuse an edit that carries the mask back.
+* Hardening: The approval preview of a database write no longer reads plugin secret tables or post meta, which database reads hide.
+* Hardening: Saved WPForms form templates hide their secret settings as forms do, in post reads and content search and edit, and an edit that carries the mask back is refused.
+* Hardening: Listing posts with a search term is refused for WPForms forms, form templates, Customizer drafts and revisions, whose stored content holds settings WPVibe hides, so a search can't be used to guess them.
+
 = 1.25.0 =
 * Feature: On sites running WP 2FA 4.3 or later, the WPVibe settings page now says when WPVibe's Application Passwords may log in without a second factor, and the site owner can turn that exception off, or back on, with one button. On a multisite network, only a network administrator can turn it back on.
 * Feature: Beaver Builder pages keep the layout a save or merge replaces as a revision, and your AI can put it back.
@@ -332,19 +347,6 @@ No. You ask in plain words and your AI does the work, including writing theme co
 * Feature: Your AI can list a post's categories and tags (wp post term list), look up a single category or tag (wp term get), and read and change term meta (wp term meta).
 * Fix: Reading a page's HTML works on WordPress sites installed in a subfolder (for example example.com/blog). It used to fetch a "page not found" page instead and report success.
 * Fix: Beaver Builder saves refuse a module whose internal id does not match its key, which Beaver would otherwise drop or rename while reporting success.
-
-= 1.21.0 =
-* Security: Pending plugin, theme and WordPress updates can no longer be pointed at a different download through an option change. WordPress's update records are now read-only to your AI.
-* Security: The list of user roles is now protected on every site, including sites with a custom database table prefix and every multisite subsite.
-* Security: The draft theme file tools only ever work inside a draft theme WPVibe created, never in your live theme or its parent theme.
-* Security: The SeedProd builder sign-in that WPVibe opens to compile your pages can no longer switch on "Dangerously bypass approvals".
-* Security: The approval preview for a database query no longer runs statements the query itself would refuse, such as file reads or queries on protected tables.
-* Security: With "Allow for WPVibe" on behind a security plugin that blocks application passwords, only the WPVibe password of an account connected to WPVibe gets through. Other accounts, and the same account's other application passwords, stay blocked.
-* Fix: Draft theme editing works on Windows hosts and local Windows installs (for example Local). Reading, editing and outlining existing files no longer fail with a path error.
-* Fix: Your AI can no longer delete the WordPress user WPVibe is connected as, which used to break the connection until you reconnected by hand. It is told to reconnect as another user first.
-* Fix: Post meta and user meta writes follow WP-CLI's --format option. JSON text stored by plugins such as SeedProd and Elementor stays text instead of being turned into an array, and --format=json or --format=plaintext picks either one.
-* Fix: User meta saved through WPVibe keeps escaped quotes, so JSON text in user meta stays valid.
-* Improvement: option pluck supports --format=json, so your AI can tell true, 1 and "1" apart. Undoing an Astra setting change uses it.
 
 = Older versions =
 WP.org caps the changelog at 5,000 words. For the full release history back to 1.0.0, see https://wpvibe.ai/changelog/

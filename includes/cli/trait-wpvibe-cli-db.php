@@ -14,6 +14,25 @@ trait WPVibe_CLI_Db {
 	private $sr_incomplete = false;
 	/** Objects replace_in_value has walked in this value, by spl_object_id(), held so no id is reused mid-walk (#1867). */
 	private $sr_walked = array();
+	/**
+	 * replace_in_value's budget for one value (#1963): an array that holds itself, or the level below it twice by
+	 * reference, is walked once per path, and arrays have no id to remember. A count, not a clock, so the preview, the
+	 * dry run and the run agree: a call costs 1, an array 1 more per key, and a string 1 more per 16 bytes it holds or a
+	 * replacement adds. The cap is a million plus the stored value's length, so a value with no references never
+	 * reaches it, and a small planted one stops in about half a second.
+	 */
+	private $sr_value_steps   = 0;
+	private $sr_value_cap     = 0;
+	private $sr_value_tripped = false;
+	/**
+	 * replace_in_value's memory for one value (#1963): a decoded leaf whose object refers to itself stays alive until PHP's
+	 * cycle collector runs, so a leaf reached again by reference kept every copy. The collector runs each time memory
+	 * passes the mark, and still past the cap after it, the value is past its budget.
+	 */
+	private $sr_gc_mark   = 0;
+	private $sr_value_mem = 0;
+	/** How many secrets masking found in each JSON text met in this value, so text reached again is masked once (#1963). */
+	private $sr_json_masked = array();
 	/** Set true when replace_in_value meets JSON text with a secret field it cannot rewrite exactly; the row is skipped, unreported. */
 	private $sr_secret_text = false;
 	/** The column naming each row of the table being rewritten (option_name, meta_key), or null. */
@@ -639,9 +658,96 @@ trait WPVibe_CLI_Db {
 		return false;
 	}
 
+	/** True when $name is a posts table: this site's, its network's, or one of its sites' (wp_2_posts). */
+	private function is_posts_table( $name ) {
+		global $wpdb;
+		$prefixes = array_unique( array_filter( array( (string) $wpdb->prefix, isset( $wpdb->base_prefix ) ? (string) $wpdb->base_prefix : '', 'wp_' ), 'strlen' ) );
+		foreach ( $prefixes as $prefix ) {
+			if ( preg_match( '/^' . preg_quote( $prefix, '/' ) . '(?:\d+_)?posts$/i', (string) $name ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
-	 * The kind of a plugin table that keeps a secret in a plain column (#1745), or null. Only db query's read masks
-	 * these: writes and their approvals treat them as before.
+	 * Whether $sql can read post_content: it names the column, selects `*`, or is MySQL 8's TABLE statement. A statement
+	 * with none of them never sees a form's JSON, so the form lookup is skipped (#1998); a false match only costs the lookup.
+	 */
+	private function sql_may_read_post_content( $sql ) {
+		return (bool) preg_match( '/post_content|\*|\bTABLE\b/i', (string) $sql );
+	}
+
+	/**
+	 * What form_secret_rows found for each posts table in this command.
+	 *
+	 * @var array<string, array|string|null>
+	 */
+	private $form_secret_rows = array();
+
+	/**
+	 * The rows of a posts table a read must mask (#1998): WPForms forms, form templates and their revisions whose JSON
+	 * holds a secret-named setting (a webhook token, a payment key), the settings post get and content/search mask
+	 * (WPVibe_Content_Ops::masked_form_content). Returns null when there is none, so the table reads as written;
+	 * ['ids' => [...], 'all' => null]; past the row cap or the time budget ['ids' => [], 'all' => <the candidate SQL>]
+	 * to mask every form row; 'unknown' when the lookup failed, so the read is refused instead of running raw.
+	 */
+	private function form_secret_rows( $table ) {
+		global $wpdb;
+		$table = (string) $table;
+		if ( array_key_exists( $table, $this->form_secret_rows ) ) {
+			return $this->form_secret_rows[ $table ];
+		}
+		$t         = $this->esc_sql_ident( $table );
+		$forms     = "`post_type` IN ('wpforms', 'wpforms-template')";
+		$candidate = "({$forms} OR (`post_type` = 'revision' AND `post_parent` IN (SELECT `ID` FROM {$t} WHERE {$forms})))";
+		$cap       = 1000;
+		$max_bytes = 65536;
+		$error     = (string) $wpdb->last_error;
+		$wpdb->last_error = '';
+		$this->db_query_read_timeout( 30 ); // The same limit as the read itself.
+		$rows   = $this->db_query_call( 'get_results', "SELECT `ID` AS id, LEFT(`post_content`, {$max_bytes}) AS c FROM {$t} WHERE {$candidate} LIMIT " . ( $cap + 1 ), ARRAY_A );
+		$failed = ! is_array( $rows ) || '' !== (string) $wpdb->last_error;
+		$this->db_query_read_timeout( 0 );
+		$wpdb->last_error = $error;
+		$all = array( 'ids' => array(), 'all' => $candidate );
+		if ( $failed ) {
+			$found = 'unknown';
+		} elseif ( count( $rows ) > $cap ) {
+			$found = $all;
+		} else {
+			// The same budget as the options lookup (#1752): past it every form row is masked.
+			$deadline = microtime( true ) + max( 0.0, (float) apply_filters( 'wpvibe_db_query_secret_scan_seconds', 5.0 ) );
+			$ids      = array();
+			WPVibe_CLI::mask_deadline( $deadline );
+			try {
+				foreach ( $rows as $row ) {
+					$id      = (int) ( is_array( $row ) && isset( $row['id'] ) ? $row['id'] : 0 );
+					$content = (string) ( is_array( $row ) && isset( $row['c'] ) ? $row['c'] : '' );
+					if ( $id <= 0 ) {
+						continue;
+					}
+					// A form cut at the byte cap cannot be checked, so it is masked.
+					if ( strlen( $content ) >= $max_bytes || WPVibe_Content_Ops::masked_form_content( $content ) !== $content ) {
+						$ids[ $id ] = true;
+					}
+					if ( microtime( true ) > $deadline || WPVibe_CLI::mask_tripped() ) {
+						$ids = null;
+						break;
+					}
+				}
+			} finally {
+				WPVibe_CLI::mask_deadline( 0 );
+			}
+			$found = null === $ids ? $all : ( $ids ? array( 'ids' => array_keys( $ids ), 'all' => null ) : null );
+		}
+		$this->form_secret_rows[ $table ] = $found;
+		return $found;
+	}
+
+	/**
+	 * The kind of a plugin table that keeps a secret in a plain column (#1745), or null. db query's read masks these and
+	 * a write's preview skips them (#1930); approvals treat them as before.
 	 */
 	private function plugin_secret_table_kind( $name ) {
 		foreach ( self::$plugin_secret_tables as $kind => $table ) {
@@ -654,12 +760,15 @@ trait WPVibe_CLI_Db {
 
 	/**
 	 * Plugin tables that keep a secret in a plain column (#1745), by name suffix: the columns the masked copy needs, and
-	 * the column masked (on every row, or where the row's name column looks like a secret's name).
+	 * the column or columns masked (on every row, or where the row's name column looks like a secret's name).
 	 */
 	private static $plugin_secret_tables = array(
 		'wfconfig'       => array( 'suffix' => 'wfconfig', 'needs' => array( 'name', 'val' ), 'mask' => 'val', 'name' => 'name' ),
 		'wc_webhooks'    => array( 'suffix' => 'wc_webhooks', 'needs' => array( 'secret' ), 'mask' => 'secret', 'name' => null ),
 		'payment_tokens' => array( 'suffix' => 'woocommerce_payment_tokens', 'needs' => array( 'token' ), 'mask' => 'token', 'name' => null ),
+		// Wordfence Login Security (#1933): each user's TOTP seed and recovery codes, and its own shared secrets.
+		'wfls_secrets'   => array( 'suffix' => 'wfls_2fa_secrets', 'needs' => array( 'secret', 'recovery' ), 'mask' => array( 'secret', 'recovery' ), 'name' => null ),
+		'wfls_settings'  => array( 'suffix' => 'wfls_settings', 'needs' => array( 'name', 'value' ), 'mask' => 'value', 'name' => 'name' ),
 	);
 
 	/** The columns that make a table core's table of that kind, whatever its prefix. */
@@ -668,6 +777,8 @@ trait WPVibe_CLI_Db {
 		'sitemeta' => array( 'site_id', 'meta_key', 'meta_value' ),
 		'usermeta' => array( 'user_id', 'meta_key', 'meta_value' ),
 		'users'    => array( 'user_login', 'user_pass', 'user_activation_key' ),
+		'postmeta' => array( 'post_id', 'meta_key', 'meta_value' ),
+		'posts'    => array( 'id', 'post_content', 'post_type', 'post_parent' ),
 	);
 
 	/**
@@ -680,12 +791,13 @@ trait WPVibe_CLI_Db {
 	/**
 	 * On a single site, the kind of a table in this database that another install left (wp2_options, wp2_users), told
 	 * from a plugin table with the same suffix by its columns. Null when $name is no such table; 'unknown' when the
-	 * lookup failed, so the read is refused instead of running raw.
+	 * lookup failed, so the read is refused instead of running raw. $kinds: the suffixes asked about; post meta only where
+	 * a caller asks for it (the read path, #1933, and a write's preview, #1930), never through secret_table_kind.
 	 */
-	private function other_install_secret_kind( $name ) {
+	private function other_install_secret_kind( $name, $kinds = 'usermeta|sitemeta|options|users' ) {
 		global $wpdb;
 		$name = (string) $name;
-		if ( is_multisite() || ! preg_match( '/(usermeta|sitemeta|options|users)$/i', $name, $m ) ) {
+		if ( is_multisite() || ! preg_match( '/(' . $kinds . ')$/i', $name, $m ) ) {
 			return null;
 		}
 		// Keyed as typed: with lower_case_table_names=0, WP2_USERS and wp2_users are two tables.
@@ -725,14 +837,14 @@ trait WPVibe_CLI_Db {
 	 * that cannot be read, so the read is refused instead of running raw. Null for anything else, a column qualifier
 	 * (`t.options`) included.
 	 */
-	private function other_schema_secret_kind( $tokens, $i ) {
+	private function other_schema_secret_kind( $tokens, $i, $kinds = 'usermeta|sitemeta|options|users' ) {
 		global $wpdb;
 		$name = (string) $tokens[ $i ][1];
 		$prev = isset( $tokens[ $i - 1 ] ) ? $tokens[ $i - 1 ] : null;
 		$db   = isset( $tokens[ $i - 2 ] ) ? $tokens[ $i - 2 ] : null;
 		$next = isset( $tokens[ $i + 1 ] ) ? $tokens[ $i + 1 ] : null;
 		if ( null === $prev || null === $db || 'p' !== $prev[0] || '.' !== $prev[1] || in_array( $db[0], array( 'p', 'v' ), true )
-			|| ( null !== $next && 'p' === $next[0] && '.' === $next[1] ) || ! preg_match( '/(usermeta|sitemeta|options|users)$/i', $name, $m )
+			|| ( null !== $next && 'p' === $next[0] && '.' === $next[1] ) || ! preg_match( '/(' . $kinds . ')$/i', $name, $m )
 			|| ( ( function_exists( 'mb_strtolower' ) || ! preg_match( '/[\x80-\xFF]/', (string) $db[1] ) ) && ! $this->sql_names_other_schema( array( function_exists( 'mb_strtolower' ) ? mb_strtolower( (string) $db[1], 'UTF-8' ) : strtolower( (string) $db[1] ) ) ) ) ) {
 			return null;
 		}
@@ -776,7 +888,9 @@ trait WPVibe_CLI_Db {
 		}
 		// Where a literal ends depends on the server's sql_mode (backslash escapes) or, after a high byte, on the
 		// connection's character set: the rewrite runs only when every reading puts the tables in the same place.
-		if ( $refs[0] !== $refs[1] || ( preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) && preg_match( '/options|sitemeta|usermeta|users|api_keys|wfconfig|wc_webhooks|payment_tokens|postmeta/i', $sql ) ) ) {
+		$doubt = preg_match( '/[\x80-\xFF][\\\\`]/', $sql );
+		if ( $refs[0] !== $refs[1] || ( $doubt && preg_match( '/options|sitemeta|usermeta|users|api_keys|wfconfig|wc_webhooks|payment_tokens|wfls_|postmeta/i', $sql ) )
+			|| ( $doubt && preg_match( '/posts/i', $sql ) && $this->sql_may_read_post_content( $sql ) ) ) {
 			return array( 'refuse' => $this->secret_read_refusal() );
 		}
 		$refs = $refs[0];
@@ -834,10 +948,19 @@ trait WPVibe_CLI_Db {
 				$kind = $this->plugin_secret_table_kind( $t[1] );
 			}
 			if ( null === $kind && $this->is_post_meta_table( $t[1] ) ) {
-				$kind = 'postmeta'; // Read path only (#1746): writes and their approvals treat it as before.
+				$kind = 'postmeta'; // Masked on reads (#1746); a write's preview skips it (#1930), approvals as before.
+			}
+			if ( null === $kind && $this->sql_may_read_post_content( $sql ) ) {
+				// This site's posts, or another install's in this database (as #1933 for post meta): only where a WPForms form holds a secret (#1998).
+				$posts = $this->is_posts_table( $t[1] ) ? 'posts' : $this->other_install_secret_kind( $t[1], 'posts' );
+				$forms = 'posts' === $posts ? $this->form_secret_rows( $t[1] ) : $posts;
+				$kind  = null === $forms ? null : ( 'unknown' === $forms ? 'unknown' : 'posts' );
 			}
 			if ( null === $kind ) {
-				$kind = $this->other_schema_secret_kind( $tokens, $i );
+				$kind = $this->other_install_secret_kind( $t[1], 'postmeta' ); // Another install's post meta (#1933).
+			}
+			if ( null === $kind ) {
+				$kind = $this->other_schema_secret_kind( $tokens, $i, 'usermeta|sitemeta|options|users|postmeta' ); // Post meta: not through secret_table_kind (#1933).
 			}
 			if ( null === $kind ) {
 				continue;
@@ -952,6 +1075,7 @@ trait WPVibe_CLI_Db {
 			'usermeta' => array( 'meta_key', 'meta_value' ),
 			'postmeta' => array( 'meta_key', 'meta_value' ),
 			'users'    => array( 'user_pass', 'user_activation_key' ),
+			'posts'    => array( 'id', 'post_content' ),
 		);
 		$core  = array(
 			'options'  => array( 'option_id', 'option_name', 'option_value', 'autoload' ),
@@ -959,6 +1083,7 @@ trait WPVibe_CLI_Db {
 			'usermeta' => array( 'umeta_id', 'user_id', 'meta_key', 'meta_value' ),
 			'postmeta' => array( 'meta_id', 'post_id', 'meta_key', 'meta_value' ),
 			'users'    => array( 'ID', 'user_login', 'user_pass', 'user_nicename', 'user_email', 'user_url', 'user_registered', 'user_activation_key', 'user_status', 'display_name' ),
+			'posts'    => array( 'ID', 'post_author', 'post_date', 'post_date_gmt', 'post_content', 'post_title', 'post_excerpt', 'post_status', 'comment_status', 'ping_status', 'post_password', 'post_name', 'to_ping', 'pinged', 'post_modified', 'post_modified_gmt', 'post_content_filtered', 'post_parent', 'guid', 'menu_order', 'post_type', 'post_mime_type', 'comment_count' ),
 		);
 		$wpdb->last_error = '';
 		$columns = $this->db_query_call( 'get_col', 'SHOW COLUMNS FROM ' . $this->esc_sql_ident( $table ) );
@@ -1000,6 +1125,17 @@ trait WPVibe_CLI_Db {
 		} elseif ( 'usermeta' === $kind || 'postmeta' === $kind ) {
 			// Post meta (#1746) by the same per-row test of the key as user meta: no lookup, so no scan of a large table.
 			$swap['meta_value'] = 'CASE WHEN ' . $this->user_meta_secret_condition( 'meta_key' ) . ' THEN ' . $mask . ' ELSE `meta_value` END';
+		} elseif ( 'posts' === $kind ) {
+			// A form's secret-named settings (#1998): the whole post_content of each form row that holds one.
+			$found = $this->form_secret_rows( $table );
+			if ( ! is_array( $found ) ) {
+				return null;
+			}
+			if ( null !== $found['all'] ) {
+				$this->secret_scan_degraded = true;
+			}
+			$when                 = null !== $found['all'] ? $found['all'] : '`ID` IN (' . implode( ', ', array_map( 'intval', $found['ids'] ) ) . ')';
+			$swap['post_content'] = 'CASE WHEN ' . $when . ' THEN ' . $mask . ' ELSE `post_content` END';
 		} else {
 			$swap['user_pass']           = 'NULL';
 			$swap['user_activation_key'] = 'NULL';
@@ -1017,7 +1153,7 @@ trait WPVibe_CLI_Db {
 		return '(SELECT ' . implode( ', ', $select ) . ' FROM ' . $this->esc_sql_ident( $table ) . ')';
 	}
 
-	/** `(SELECT ... FROM table)` for a plugin table in $plugin_secret_tables, with its secret column masked (#1745). */
+	/** `(SELECT ... FROM table)` for a plugin table in $plugin_secret_tables, with its secret columns masked (#1745). */
 	private function plugin_secret_derived_table( $table, $columns, $plugin ) {
 		global $wpdb;
 		$mask = $wpdb->prepare( '%s', WPVibe_CLI::SECRET_ROW_MASK );
@@ -1036,7 +1172,7 @@ trait WPVibe_CLI_Db {
 		}
 		$select = array();
 		foreach ( $columns as $column ) {
-			$select[] = 0 === strcasecmp( $plugin['mask'], (string) $column )
+			$select[] = in_array( strtolower( (string) $column ), array_map( 'strtolower', (array) $plugin['mask'] ), true )
 				? $swap . ' AS ' . $this->esc_sql_ident( $column )
 				: $this->esc_sql_ident( $column );
 		}
@@ -1190,11 +1326,11 @@ trait WPVibe_CLI_Db {
 	}
 
 	private function secret_clause_refusal() {
-		return $this->error_result( __( 'Refused: PARTITION, index hints (FORCE, USE or IGNORE INDEX) and AS OF / FOR SYSTEM_TIME cannot be used on the options, users, user meta or post meta tables, or a plugin table that holds secrets (Wordfence wfconfig, WooCommerce webhooks or payment tokens), in db query, because WPVibe reads those through a copy with secrets masked. Run the read without that clause.', 'vibe-ai' ) );
+		return $this->error_result( __( 'Refused: PARTITION, index hints (FORCE, USE or IGNORE INDEX) and AS OF / FOR SYSTEM_TIME cannot be used on the options, users, user meta or post meta tables, or a plugin table that holds secrets (Wordfence wfconfig or Login Security, WooCommerce webhooks or payment tokens), in db query, because WPVibe reads those through a copy with secrets masked. Run the read without that clause.', 'vibe-ai' ) );
 	}
 
 	private function secret_read_refusal() {
-		return $this->error_result( __( 'Refused: this read names the options, users, user meta or post meta table, or a plugin table that holds secrets (Wordfence wfconfig, WooCommerce webhooks or payment tokens), in a form WPVibe cannot check for secrets (a database-qualified or double-quoted table name, text whose quoting depends on the server\'s settings, or a plugin table whose columns could not be read). Name the table plainly, e.g. `SELECT option_name FROM {prefix}options WHERE ...`, or use `option get`, `option list`, `user list`, `user meta get` or `post meta get`.', 'vibe-ai' ) );
+		return $this->error_result( __( 'Refused: this read names the options, users, user meta or post meta table, or a plugin table that holds secrets (Wordfence wfconfig or Login Security, WooCommerce webhooks or payment tokens), in a form WPVibe cannot check for secrets (a database-qualified or double-quoted table name, text whose quoting depends on the server\'s settings, or a plugin table whose columns could not be read). Name the table plainly, e.g. `SELECT option_name FROM {prefix}options WHERE ...`, or use `option get`, `option list`, `user list`, `user meta get` or `post meta get`.', 'vibe-ai' ) );
 	}
 
 	/** Cells a read returned masked (by the derived tables above). */
@@ -1620,6 +1756,11 @@ trait WPVibe_CLI_Db {
 			foreach ( $tokens as $i => $token ) {
 				// Another database's secret table counts too (#1776), or the preview's count would read it before approval.
 				if ( 'p' !== $token[0] && ( null !== $this->protected_table_key( $token[1] ) || null !== $this->secret_table_kind( $token[1] ) || null !== $this->other_schema_secret_kind( $tokens, $i ) ) ) {
+					return true;
+				}
+				// And every table the read path masks (#1930): plugin secret tables and post meta, this install's or another's.
+				if ( 'p' !== $token[0] && ( null !== $this->plugin_secret_table_kind( $token[1] ) || $this->is_post_meta_table( $token[1] )
+					|| null !== $this->other_install_secret_kind( $token[1], 'postmeta' ) || null !== $this->other_schema_secret_kind( $tokens, $i, 'postmeta' ) ) ) {
 					return true;
 				}
 			}
@@ -2154,7 +2295,7 @@ trait WPVibe_CLI_Db {
 		if ( $this->sr_skipped_serialized > 0 ) {
 			/* translators: %d: skipped row count */
 			$data['skipped_serialized_rows'] = $this->sr_skipped_serialized;
-			$data['skipped_serialized_note'] = __( 'Rows whose serialized data references PHP classes that are not loadable were skipped to avoid corruption.', 'vibe-ai' );
+			$data['skipped_serialized_note'] = __( 'Rows whose serialized data references PHP classes that are not loadable, or is too large to walk, were skipped to avoid corruption.', 'vibe-ai' );
 		}
 		if ( $this->sr_timed_out ) {
 			$data['timed_out']        = true;
@@ -2420,13 +2561,8 @@ trait WPVibe_CLI_Db {
 	 */
 	private function sr_secret_candidates( $name_col, $value_cols, $table ) {
 		global $wpdb;
-		$parts = array( 'pass' );
-		foreach ( WPVibe_CLI::SECRET_NAME_PARTS as $part ) {
-			if ( false === strpos( $part, 'pass' ) ) {
-				$parts[] = $part;
-			}
-		}
-		$or = array();
+		$parts = $this->sr_secret_name_parts();
+		$or    = array();
 		$cs = $this->case_sensitive_columns( $table ); // The parts are lowercase (#1749).
 		foreach ( array_unique( array_filter( array_merge( array( $name_col ), $value_cols ) ) ) as $col ) {
 			$cmp = $this->sql_lowercased_if( 'COALESCE(' . $this->esc_sql_ident( $col ) . ", '')", $col, $cs );
@@ -2437,10 +2573,21 @@ trait WPVibe_CLI_Db {
 		return $or ? 'IFNULL((' . implode( ' OR ', $or ) . '), 0)' : '0';
 	}
 
+	/** The lowercase parts whose presence anywhere in a row means it may hold a secret, for SQL and for PHP alike. */
+	private function sr_secret_name_parts() {
+		$parts = array( 'pass' );
+		foreach ( WPVibe_CLI::SECRET_NAME_PARTS as $part ) {
+			if ( false === strpos( $part, 'pass' ) ) {
+				$parts[] = $part;
+			}
+		}
+		return $parts;
+	}
+
 	/**
 	 * The preview's count for one table, as [ count, up to 4 ids of counted rows (posts only) ], exactly as the dry run
-	 * would count it: rows that cannot hold a secret in SQL; the rest paged by primary key and read in chunks of 50,
-	 * each judged by sr_replace_value() with secret fields skipped, until the count passes $cap or the rows run out.
+	 * would count it: rows that cannot hold a secret in SQL; the rest paged by primary key and read in chunks of up to
+	 * 50 rows and 8 MB of values (a bigger row alone, #1920), each judged by sr_replace_value() with secret fields skipped, until the count passes $cap or the rows run out.
 	 * A count above $cap means "more than $cap". Null when the preview's time ran out first; false on an SQL error.
 	 */
 	private function sr_preview_count_table( $table, $primary_keys, $name_col, $scoped, $where, $old, $new, $cap, $deadline, $want_ids ) {
@@ -2465,6 +2612,10 @@ trait WPVibe_CLI_Db {
 			return array( $n, $ids );
 		}
 		$cols   = array_values( array_unique( array_merge( $primary_keys, array_filter( array( $name_col ) ), $scoped ) ) );
+		// Each key page carries its rows' value sizes, so a chunk of large page-builder values stays bounded in bytes (#1920).
+		$len_sql = implode( ' + ', array_map( function ( $col ) {
+			return 'COALESCE(LENGTH(' . $this->esc_sql_ident( $col ) . '), 0)';
+		}, $scoped ) );
 		$single = 1 === count( $primary_keys );
 		$last   = null;
 		$offset = 0;
@@ -2476,14 +2627,25 @@ trait WPVibe_CLI_Db {
 			$page_tail  = $single ? '' : ' OFFSET ' . $offset;
 			// Keys only: a page of large page-builder values never sits in memory at once.
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$keys = $wpdb->get_results( "SELECT {$pk_sql} FROM {$t} WHERE {$where} AND {$risky}{$page_where} ORDER BY {$pk_sql} LIMIT 200{$page_tail}", ARRAY_A ); // nosemgrep: direct-db-query
+			$keys = $wpdb->get_results( "SELECT {$pk_sql}, ({$len_sql}) AS `wpvibe_sr_bytes` FROM {$t} WHERE {$where} AND {$risky}{$page_where} ORDER BY {$pk_sql} LIMIT 200{$page_tail}", ARRAY_A ); // nosemgrep: direct-db-query
 			if ( ! empty( $wpdb->last_error ) ) {
 				return false;
 			}
 			if ( empty( $keys ) ) {
 				return array( $n, $ids );
 			}
-			foreach ( array_chunk( $keys, 50 ) as $chunk ) {
+			$chunks = array();
+			$bytes  = 0;
+			foreach ( $keys as $key ) {
+				$size = (int) ( $key['wpvibe_sr_bytes'] ?? 0 );
+				if ( ! $chunks || count( end( $chunks ) ) >= 50 || ( end( $chunks ) && $bytes + $size > 8388608 ) ) {
+					$chunks[] = array();
+					$bytes    = 0;
+				}
+				$chunks[ count( $chunks ) - 1 ][] = $key;
+				$bytes += $size;
+			}
+			foreach ( $chunks as $chunk ) {
 				if ( microtime( true ) > $deadline ) {
 					return null;
 				}
@@ -2602,6 +2764,23 @@ trait WPVibe_CLI_Db {
 	 * never load whole. Mirrors wp-cli's php_handle_col (the --precise path —
 	 * always serialized-safe, never blind SQL UPDATE).
 	 */
+	/**
+	 * Rows whose composite key comes after $last in key order: (a > x) OR (a = x AND b > y) OR ..., written out rather than
+	 * as (a, b) > (x, y), which MySQL reads as a range on the key and MariaDB may not (#1919).
+	 */
+	private function sr_after_key( $primary_keys, $last ) {
+		$or = array();
+		foreach ( array_values( $primary_keys ) as $i => $pk ) {
+			$and = array();
+			for ( $j = 0; $j < $i; $j++ ) {
+				$and[] = $this->esc_sql_ident( $primary_keys[ $j ] ) . ' = ' . $this->esc_sql_value( $last[ $j ] );
+			}
+			$and[] = $this->esc_sql_ident( $pk ) . ' > ' . $this->esc_sql_value( $last[ $i ] );
+			$or[]  = '(' . implode( ' AND ', $and ) . ')';
+		}
+		return '(' . implode( ' OR ', $or ) . ')';
+	}
+
 	private function search_replace_column( $table, $col, $primary_keys, $old, $new, $dry_run, $deadline ) {
 		global $wpdb;
 
@@ -2620,7 +2799,6 @@ trait WPVibe_CLI_Db {
 		$name_sql  = null !== $name_col ? ', ' . $this->esc_sql_ident( $name_col ) : '';
 		$chunk     = 1000;
 		$last_key  = null;
-		$passes    = 0;
 
 		while ( true ) {
 			if ( microtime( true ) > $deadline ) {
@@ -2628,17 +2806,20 @@ trait WPVibe_CLI_Db {
 				break;
 			}
 			$where = 'WHERE ' . $match . $this->search_replace_row_guard( $table ) . $this->search_replace_snippet_guard( $table );
-			if ( $single_pk && null !== $last_key ) {
-				$where .= ' AND ' . $pk_sql . ' > ' . $this->esc_sql_value( $last_key );
+			// Paged by key, a composite one too (#1919): every matching row is read once, so rows skipped as secret-only
+			// matches never hold the page, and a live run's replaced rows dropping out of the match can't shift it.
+			if ( null !== $last_key ) {
+				$where .= $single_pk
+					? ' AND ' . $pk_sql . ' > ' . $this->esc_sql_value( $last_key )
+					: ' AND ' . $this->sr_after_key( $primary_keys, $last_key );
 			}
-			$order = $single_pk ? " ORDER BY {$pk_sql} ASC" : '';
+			$order = " ORDER BY {$pk_sql} ASC";
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$rows = $wpdb->get_results( "SELECT {$pk_sql}{$name_sql} FROM {$table_sql} {$where}{$order} LIMIT {$chunk}" ); // nosemgrep: direct-db-query
 			if ( empty( $rows ) ) {
 				break;
 			}
 
-			$count_before = $count;
 			foreach ( $rows as $keys ) {
 				$keys     = (array) $keys;
 				$row_name = null !== $name_col ? (string) ( $keys[ $name_col ] ?? '' ) : '';
@@ -2681,17 +2862,16 @@ trait WPVibe_CLI_Db {
 				}
 			}
 
+			$last_row = end( $rows );
 			if ( $single_pk ) {
-				$last_row = end( $rows );
-				$pk_name  = $primary_keys[0];
-				$last_key = $last_row->{$pk_name};
-				continue;
+				$last_key = $last_row->{$primary_keys[0]};
+			} else {
+				$last_key = array();
+				foreach ( $primary_keys as $pk ) {
+					$last_key[] = $last_row->{$pk};
+				}
 			}
-
-			// Composite PK: live runs converge because replaced rows stop
-			// matching the LIKE. Dry runs would loop forever, so single capped
-			// pass; live runs bail when a pass makes no progress.
-			if ( $dry_run || $count === $count_before || ++$passes > 500 ) {
+			if ( count( $rows ) < $chunk ) {
 				break;
 			}
 		}
@@ -2702,7 +2882,20 @@ trait WPVibe_CLI_Db {
 
 	private function replace_in_value( $data, $old, $new, $old_json, $new_json, $depth = 0 ) {
 		if ( 0 === $depth ) {
-			$this->sr_walked = array();
+			$this->sr_walked        = array();
+			$this->sr_value_steps   = 0;
+			$this->sr_value_cap     = 1000000 + ( is_string( $data ) ? strlen( $data ) : 0 );
+			$this->sr_value_tripped = false;
+			$this->sr_json_masked   = array();
+			$usage                  = memory_get_usage();
+			$this->sr_gc_mark       = $usage + 16 * 1024 * 1024;
+			// About 64 MB, and room for a large stored value's own decoding, which a value with no references needs too.
+			$this->sr_value_mem = $usage + 64 * 1024 * 1024 + 16 * ( is_string( $data ) ? strlen( $data ) : 0 );
+		}
+		// A string costs its length, an array its keys: reached again by reference, a JSON string is masked again, any
+		// string replaced again in place, and every key's name checked again.
+		if ( $this->sr_charge( is_string( $data ) ? 1 + ( strlen( $data ) >> 4 ) : ( is_array( $data ) ? 1 + count( $data ) : 1 ) ) ) {
+			return $data;
 		}
 		if ( $depth > 64 ) {
 			return $data;
@@ -2721,26 +2914,44 @@ trait WPVibe_CLI_Db {
 				error_reporting( $error_level ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions
 			}
 			if ( false !== $unserialized ) {
-				$inner = $this->replace_in_value( $unserialized, $old, $new, $old_json, $new_json, $depth + 1 );
-				if ( $this->sr_incomplete ) {
-					return $data;
-				}
-				return serialize( $inner ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
+				// A leaf's decoded objects are its own, shared with nothing outside it: its walk starts with none walked, so the
+				// first it meets doesn't copy the outer set, and they are let go once it is walked, or a leaf reached again by
+				// reference keeps every copy decoded on each visit.
+				$held            = $this->sr_walked;
+				$this->sr_walked = array();
+				$inner           = $this->replace_in_value( $unserialized, $old, $new, $old_json, $new_json, $depth + 1 );
+				$this->sr_walked = $held;
+				$out             = $this->sr_incomplete ? $data : serialize( $inner ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
+				unset( $unserialized, $inner );
+				$this->sr_leaf_walked();
+				return $this->sr_value_tripped ? $data : $out;
 			}
 			$json = $this->sr_secret_json_replace( $data, $old, $new, $old_json, $new_json, $depth );
 			if ( null !== $json ) {
 				return $json;
 			}
-			$data = str_replace( $old, $new, $data );
+			// What each replacement adds is charged before it is made: a string reached again by reference grows each
+			// time, and the escaped pass runs on what the first pass made.
+			if ( $this->sr_charge( ( max( 0, strlen( $new ) - strlen( $old ) ) * substr_count( $data, $old ) ) >> 4 ) ) {
+				return $data;
+			}
+			$replaced = str_replace( $old, $new, $data );
 			if ( $old_json !== $old ) {
 				// Raw JSON in the DB (font data, block attrs) stores escaped slashes.
-				$data = str_replace( $old_json, $new_json, $data );
+				if ( $this->sr_charge( ( max( 0, strlen( $new_json ) - strlen( $old_json ) ) * substr_count( $replaced, $old_json ) ) >> 4 ) ) {
+					return $data;
+				}
+				$replaced = str_replace( $old_json, $new_json, $replaced );
 			}
-			return $data;
+			return $replaced;
 		}
 		// A secret field is never rewritten, so neither the run nor its count says whether it held the text (#1624).
 		if ( is_array( $data ) ) {
 			foreach ( $data as $k => $v ) {
+				// A key's name is checked on every visit, and the check grows with its length.
+				if ( $this->sr_value_tripped || ( is_string( $k ) && $this->sr_charge( strlen( $k ) >> 4 ) ) ) {
+					break;
+				}
 				if ( is_string( $k ) && WPVibe_CLI::is_secret_field( $k ) ) {
 					continue;
 				}
@@ -2761,6 +2972,10 @@ trait WPVibe_CLI_Db {
 			}
 			$this->sr_walked[ $id ] = $data;
 			foreach ( get_object_vars( $data ) as $k => $v ) {
+				// A key's name is checked on every visit, and the check grows with its length.
+				if ( $this->sr_value_tripped || ( is_string( $k ) && $this->sr_charge( strlen( $k ) >> 4 ) ) ) {
+					break;
+				}
 				if ( is_string( $k ) && WPVibe_CLI::is_secret_field( $k ) ) {
 					continue;
 				}
@@ -2771,10 +2986,39 @@ trait WPVibe_CLI_Db {
 		return $data;
 	}
 
+	/** Adds $units to replace_in_value's budget for this value; true once it is spent (the value is then incomplete). */
+	private function sr_charge( $units ) {
+		$this->sr_value_steps += $units;
+		if ( ! $this->sr_value_tripped && $this->sr_value_steps > $this->sr_value_cap ) {
+			$this->sr_value_tripped = true;
+			$this->sr_incomplete    = true;
+		}
+		return $this->sr_value_tripped;
+	}
+
+	/**
+	 * After a decoded leaf is walked and let go (#1963): a collection on every leaf costs seconds on a large value, so one
+	 * runs only once memory passes the mark, which then moves to 16 MB above what it left. Still past the value's memory
+	 * cap after one, the value is past its budget (incomplete, or secret), and left as stored.
+	 */
+	private function sr_leaf_walked() {
+		if ( memory_get_usage() <= $this->sr_gc_mark ) {
+			return;
+		}
+		gc_collect_cycles();
+		$usage            = memory_get_usage();
+		$this->sr_gc_mark = $usage + 16 * 1024 * 1024;
+		if ( ! $this->sr_value_tripped && $usage > $this->sr_value_mem ) {
+			$this->sr_value_tripped = true;
+			$this->sr_incomplete    = true;
+		}
+	}
+
 	/**
 	 * One stored value through replace_in_value, as [ replaced, status ]: 'changed', 'unchanged', 'incomplete' (an
-	 * object WPVibe will not load; counted as skipped), or 'secret' (a value with a secret field that cannot be walked
-	 * field by field: malformed serialized text, an unloadable object or JSON that will not re-encode exactly; skipped
+	 * object WPVibe will not load, or a value past replace_in_value's budget, #1963; counted as skipped), or 'secret' (a
+	 * value with a secret field that cannot be walked field by field: malformed serialized text, an unloadable object,
+	 * JSON that will not re-encode exactly, or a value past the budget whose text names a secret part; skipped
 	 * unreported, since a count would answer for the secret). The dry run, the live run and the preview share it.
 	 */
 	private function sr_replace_value( $value, $old, $new, $old_json, $new_json ) {
@@ -2788,6 +3032,23 @@ trait WPVibe_CLI_Db {
 		$this->sr_incomplete  = false;
 		$this->sr_secret_text = false;
 		$replaced             = $this->replace_in_value( $value, $old, $new, $old_json, $new_json );
+		if ( $this->sr_value_tripped ) {
+			// Too big to walk is too big to check field by field: masking would walk it the same way, spending the
+			// request's masking budget (#1760). Text naming no secret part cannot hold one, so it is counted as skipped;
+			// otherwise it is skipped unreported, as sr_secret_candidates() judges a row in SQL (#1963). Matched as LIKE
+			// matches there: `_` is any one character (`x-api-key`); text that isn't valid UTF-8 fails closed. JSON the walk
+			// already found a secret in (an escaped key, `\u0074oken`) is judged by that.
+			if ( $this->sr_secret_text || array_sum( $this->sr_json_masked ) > 0 ) {
+				return array( $value, 'secret' );
+			}
+			$lower = strtolower( (string) $value );
+			foreach ( $this->sr_secret_name_parts() as $part ) {
+				if ( 0 !== preg_match( '/' . strtr( preg_quote( $part, '/' ), array( '_' => '.' ) ) . '/su', $lower ) ) {
+					return array( $value, 'secret' );
+				}
+			}
+			return array( $value, 'incomplete' );
+		}
 		if ( $this->sr_incomplete ) {
 			return array( $value, $this->sr_value_holds_secret( $value ) ? 'secret' : 'incomplete' );
 		}
@@ -2816,16 +3077,26 @@ trait WPVibe_CLI_Db {
 		if ( '' === $trim || ( '{' !== $trim[0] && '[' !== $trim[0] ) ) {
 			return null;
 		}
-		$masked = 0;
-		WPVibe_CLI::mask_secrets( '', $text, $masked );
+		if ( ! isset( $this->sr_json_masked[ $text ] ) ) {
+			$masked = 0;
+			WPVibe_CLI::mask_secrets( '', $text, $masked );
+			$this->sr_json_masked[ $text ] = $masked;
+		}
+		$masked = $this->sr_json_masked[ $text ];
 		if ( 0 === $masked ) {
 			return null;
 		}
 		$decoded = json_decode( $text );
 		foreach ( array( 0, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) as $flags ) {
 			if ( json_encode( $decoded, $flags ) === $text ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- must match the stored bytes exactly.
-				$walked = $this->replace_in_value( $decoded, $old, $new, $old_json, $new_json, $depth + 1 );
-				return json_encode( $walked, $flags ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode
+				$held            = $this->sr_walked; // As for a serialized leaf: its decoded objects are its own.
+				$this->sr_walked = array();
+				$walked          = $this->replace_in_value( $decoded, $old, $new, $old_json, $new_json, $depth + 1 );
+				$this->sr_walked = $held;
+				$out             = json_encode( $walked, $flags ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode
+				unset( $decoded, $walked );
+				$this->sr_leaf_walked();
+				return $out;
 			}
 		}
 		$this->sr_secret_text = true;

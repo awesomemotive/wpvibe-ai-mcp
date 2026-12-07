@@ -39,6 +39,17 @@ trait WPVibe_CLI_Post {
 				return $this->error_result( sprintf( __( 'post list does not support --%s here. Supported filters: s, author, year, monthnum, post_type, post_status, posts_per_page, offset, paged, orderby, order. For richer queries use the REST API (/wp/v2/posts).', 'vibe-ai' ), $flag ) );
 			}
 		}
+		// WordPress matches --s against the stored post_content, and a WPForms form's or a Customizer draft's content holds
+		// settings read masked (#1964, #1781): a search would answer guesses about them (#2023). Revisions hold copies.
+		if ( isset( $flags['s'] ) ) {
+			// As WP_Query reads post_type: each name through sanitize_key() (`WPForms`, `wp.forms`), and `any` only alone.
+			$searched = is_string( $post_type ) && 'any' === sanitize_key( $post_type ) ? get_post_types( array( 'exclude_from_search' => false ) ) : array_map( 'sanitize_key', array_map( 'strval', (array) $post_type ) );
+			$masked   = array_values( array_intersect( array( 'wpforms', 'wpforms-template', 'customize_changeset', 'revision' ), $searched ) );
+			if ( $masked ) {
+				/* translators: %s: post types */
+				return $this->error_result( sprintf( __( 'post list --s is not supported for %s: WordPress searches the stored content, which holds settings WPVibe reads masked. List them without --s (titles are shown), or read one with post get.', 'vibe-ai' ), implode( ', ', $masked ) ) );
+			}
+		}
 		$paging = $this->paging_args( 'post list', $flags, (int) $args['posts_per_page'] );
 		if ( is_array( $paging ) && isset( $paging['exit_code'] ) ) {
 			return $paging;
@@ -89,6 +100,16 @@ trait WPVibe_CLI_Post {
 		return $masked ? (string) wp_json_encode( $data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT ) : (string) $content;
 	}
 
+	/**
+	 * A WPForms form or saved form template, or a revision of one: its post_content is the form's JSON, secret-named
+	 * settings included (#1964, #2022). db query masks the same post types (form_secret_rows, #1998).
+	 */
+	public static function holds_form_json( $post ) {
+		$forms = array( 'wpforms', 'wpforms-template' );
+		$type  = $post->post_type ?? '';
+		return in_array( $type, $forms, true ) || ( 'revision' === $type && in_array( get_post_type( (int) ( $post->post_parent ?? 0 ) ), $forms, true ) );
+	}
+
 	private function handle_post_get( $positional, $flags ) {
 		if ( empty( $positional[0] ) ) {
 			return $this->error_result( __( 'Post ID required.', 'vibe-ai' ) );
@@ -105,6 +126,10 @@ trait WPVibe_CLI_Post {
 		// A Customizer draft holds theme mod and option values as JSON: they read as theme mod get and option get show them (#1781).
 		if ( 'customize_changeset' === $post->post_type ) {
 			$content = self::mask_changeset_content( $content );
+		} elseif ( self::holds_form_json( $post ) ) {
+			// A WPForms form's JSON reads as content/search shows it: its secret-named settings masked (#1964).
+			// db query masks the whole post_content of such a form (#1998).
+			$content = WPVibe_Content_Ops::masked_form_content( $content );
 		}
 		if ( ! $has_explicit_fields && strlen( $content ) > 500 ) {
 			$content = mb_substr( $content, 0, 500 ) . "\n[truncated — use --fields=post_content for full content]";
@@ -1120,8 +1145,8 @@ trait WPVibe_CLI_Post {
 				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => __( 'The Additional CSS post stays a custom_css post: its post type is not changed here. Nothing was changed.', 'vibe-ai' ) );
 				continue;
 			}
-			// post get shows a changeset's secrets masked: content carrying the mask would store it over them (#1781).
-			if ( 'customize_changeset' === $post->post_type && isset( $fields['post_content'] ) && self::holds_secret_mask( $fields['post_content'] ) ) {
+			// post get shows a changeset's or a form's secrets masked: content carrying the mask would store it over them (#1781, #1964).
+			if ( ( 'customize_changeset' === $post->post_type || self::holds_form_json( $post ) ) && isset( $fields['post_content'] ) && self::holds_secret_mask( $fields['post_content'] ) ) {
 				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => self::secret_mask_meta_refusal( 'post_content' ) );
 				continue;
 			}
@@ -1484,7 +1509,7 @@ trait WPVibe_CLI_Post {
 	 * Builder layouts stay as stored, and nothing inside a value is walked: a form widget's api_key inside a layout,
 	 * masked, could not be written back (#1690), which would break builder edits of that page.
 	 */
-	private static function meta_read_value( $key, $value ) {
+	public static function meta_read_value( $key, $value ) {
 		if ( self::is_builder_layout_meta( $key ) || ! self::is_secret_field( $key ) ) {
 			return $value;
 		}
@@ -1498,8 +1523,9 @@ trait WPVibe_CLI_Post {
 
 	/**
 	 * Reads of post, term and user meta check the object and the key, as WordPress decides who sees them (#1624):
-	 * - the object: read_post on the post; edit_term on the term and edit_user on the user, since WordPress shows their
-	 *   meta only on those edit screens;
+	 * - the object: read_post or edit_post on the post, since its edit screen shows the meta (#1976: Advanced Product
+	 *   Fields maps read_post to a capability no role holds); edit_term on the term and edit_user on the user, since
+	 *   WordPress shows their meta only on those edit screens;
 	 * - a protected key: where its plugin registered an auth callback, that callback's answer (the same meta capability
 	 *   writes check); otherwise edit rights on the object, the edit screen where plugins show their own fields. Never
 	 *   stricter than wp-admin, and manage_options never stands in for the object.
@@ -1510,7 +1536,7 @@ trait WPVibe_CLI_Post {
 	 */
 	private function meta_read_permission( $type, $object_id, $key = null ) {
 		$object_cap = 'post' === $type ? 'read_post' : "edit_{$type}";
-		if ( ! current_user_can( $object_cap, (int) $object_id ) ) {
+		if ( ! current_user_can( $object_cap, (int) $object_id ) && ! ( 'post' === $type && current_user_can( 'edit_post', (int) $object_id ) ) ) {
 			return $this->meta_read_error( $type, $object_id, $object_cap, '' );
 		}
 		if ( null !== $key && ! $this->meta_key_readable( $type, $object_id, (string) $key ) ) {

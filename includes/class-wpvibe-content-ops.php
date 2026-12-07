@@ -334,12 +334,13 @@ class WPVibe_Content_Ops {
 	}
 
 	/**
-	 * A WPForms form's JSON with its secret-named settings masked (a webhook token, a payment key), as db query masks the
-	 * row (#1897, #1917). The stored text comes back unchanged when nothing is masked. Decoded as objects, so the form's
-	 * id-keyed field map and empty objects keep their shape. A form that doesn't parse (a corrupted one) is masked whole:
-	 * its secrets can't be told apart from the rest.
+	 * A WPForms form's JSON with its secret-named settings masked (a webhook token, a payment key), as content/search and
+	 * post get show it (#1917, #1964); db query masks the whole post_content of a form holding one (#1998). The stored text
+	 * comes back unchanged when nothing is masked. Decoded as objects, so the form's id-keyed field map and empty objects
+	 * keep their shape. A form that doesn't parse (a corrupted one) is masked whole: its secrets can't be told apart from
+	 * the rest.
 	 */
-	private static function masked_form_content( $content ) {
+	public static function masked_form_content( $content ) {
 		$data = json_decode( (string) $content );
 		if ( ! is_object( $data ) && ! is_array( $data ) ) {
 			return (string) WPVibe_CLI::mask_secrets( 'secret', (string) $content );
@@ -411,7 +412,8 @@ class WPVibe_Content_Ops {
 
 		// Filters (kses, content_save_pre, security plugins) can silently mutate
 		// the write; report the bytes that actually landed, not what was sent.
-		$readback = $this->load( $type, $args );
+		// Meta is read back as stored: load() masks a secret-named key, and the bytes that landed are what count here.
+		$readback = 'meta' === $type ? get_post_meta( (int) $args['post_id'], (string) $args['key'], true ) : $this->load( $type, $args );
 		$verbatim = is_string( $readback ) ? ( $readback === $updated ) : null;
 		$stored_len = is_string( $readback ) ? strlen( $readback ) : strlen( $updated );
 
@@ -771,13 +773,15 @@ class WPVibe_Content_Ops {
 					/* translators: %s: comma-separated field list */
 					return new WP_Error( 'bad_field', sprintf( __( 'field must be one of: %s', 'vibe-ai' ), implode( ', ', self::EDITABLE_POST_FIELDS ) ), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) ) );
 				}
-				if ( ! get_post( $post_id ) ) {
+				$post = get_post( $post_id );
+				if ( ! $post ) {
 					return new WP_Error( 'not_found', __( 'Post not found.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'not_found', false, array( 'status' => 404 ) ) );
 				}
 				$value = (string) get_post_field( $field, $post_id, 'raw' );
-				// Search and edit see a Customizer draft as post get shows it (#1781), and a WPForms form's JSON as db query
-				// shows its row (#1917); edit refuses every form write before this (wpforms_write_error).
-				if ( 'wpforms' === get_post_type( $post_id ) && 'post_content' === $field ) {
+				// Search and edit see a Customizer draft as post get shows it (#1781), and a WPForms form's or form template's
+				// JSON as db query shows its row (#1917, #2022); edit refuses every form write before this (wpforms_write_error),
+				// and store() refuses a template's masked text back.
+				if ( WPVibe_CLI::holds_form_json( $post ) && 'post_content' === $field ) {
 					return self::masked_form_content( $value );
 				}
 				return 'customize_changeset' === get_post_type( $post_id ) ? WPVibe_CLI::mask_changeset_content( $value ) : $value;
@@ -802,7 +806,8 @@ class WPVibe_Content_Ops {
 				if ( ! metadata_exists( 'post', $post_id, $key ) ) {
 					return new WP_Error( 'meta_not_found', __( 'Meta key not found on this post.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'not_found', false, array( 'status' => 404 ) ) );
 				}
-				return get_post_meta( $post_id, $key, true );
+				// Search and edit see what post meta get shows (#1746, #1931): a secret-named key masked, layouts as stored.
+				return WPVibe_CLI::meta_read_value( $key, get_post_meta( $post_id, $key, true ) );
 
 			case 'option':
 				$name     = (string) ( $args['name'] ?? '' );
@@ -1259,8 +1264,11 @@ class WPVibe_Content_Ops {
 				if ( $code_post ) {
 					return $code_post;
 				}
-				// load() masked a Customizer draft's secrets; an edit still carrying the mask would store it over them (#1781).
-				if ( 'customize_changeset' === get_post_type( (int) $args['post_id'] ) && WPVibe_CLI::holds_secret_mask( $updated ) ) {
+				// load() masked a Customizer draft's secrets, or a form template's; an edit still carrying the mask would store
+				// it over them (#1781, #2022).
+				$masked_by_load = 'customize_changeset' === get_post_type( (int) $args['post_id'] )
+					|| ( 'post_content' === $args['field'] && WPVibe_CLI::holds_form_json( get_post( (int) $args['post_id'] ) ) );
+				if ( $masked_by_load && WPVibe_CLI::holds_secret_mask( $updated ) ) {
 					return new WP_Error( 'secret_masked', WPVibe_CLI::secret_mask_meta_refusal( (string) $args['field'] ), WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403 ) ) );
 				}
 				$stripped = self::kses_strip_error( $args['field'], $updated );
@@ -1290,6 +1298,11 @@ class WPVibe_Content_Ops {
 				// Same meta-level auth boundary as load(); edit_post alone is not it.
 				if ( ! self::can_post_meta( 'edit_post_meta', $post_id, $key ) ) {
 					return $this->meta_forbidden_error( $post_id, $key );
+				}
+				// load() masked a secret-named key; an edit still carrying the mask would store it over the secret (#1931).
+				$raw = get_post_meta( $post_id, $key, true );
+				if ( WPVibe_CLI::meta_read_value( $key, $raw ) !== $raw && WPVibe_CLI::holds_secret_mask( $updated ) ) {
+					return new WP_Error( 'secret_masked', WPVibe_CLI::secret_mask_meta_refusal( $key ), WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403 ) ) );
 				}
 				// update_metadata unslashes the key and the value; slash both so the write lands on the key checked above.
 				$ok = update_post_meta( $post_id, wp_slash( $key ), wp_slash( $updated ) );

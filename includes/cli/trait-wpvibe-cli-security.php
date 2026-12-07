@@ -115,10 +115,63 @@ trait WPVibe_CLI_Security {
 				if ( ! $state['file'] ) {
 					$dry_run['note'] = __( 'The existing directory is not a readable plugin (possibly a broken or partial install); its files will still be deleted and replaced.', 'vibe-ai' );
 				}
+				$reason = __( 'plugin install --force replaces the installed plugin files in place. Downgrading past a version that migrated its data can break the plugin, and any manual edits to its files are lost. Review the version change before approving.', 'vibe-ai' );
+				// --activate on a plugin that isn't active also turns it on: its own
+				// operation, so a remembered reinstall approval never covers it.
+				if ( ! empty( $flags['activate'] ) && ! $state['active'] ) {
+					$dry_run['activates'] = true;
+					return array(
+						'operation' => 'plugin_install_force_activate:' . $state['slug'],
+						'reason'    => $reason . ' ' . __( 'With --activate, the plugin is also turned on, so its code runs on every page of the site.', 'vibe-ai' ),
+						'dry_run'   => $dry_run,
+					);
+				}
 				return array(
 					'operation' => 'plugin_install_force:' . $state['slug'],
-					'reason'    => __( 'plugin install --force replaces the installed plugin files in place. Downgrading past a version that migrated its data can break the plugin, and any manual edits to its files are lost. Review the version change before approving.', 'vibe-ai' ),
+					'reason'    => $reason,
 					'dry_run'   => $dry_run,
+				);
+			}
+		}
+
+		// plugin install --activate puts a plugin from WordPress.org on the site
+		// and runs its code on every request in one call (7ASecurity AWE-01-003).
+		// Only when the handler will install: it refuses an existing install
+		// without --force, core refuses an existing folder without --force, and
+		// a --force replace asks above.
+		if ( 'plugin install' === $command_key && ! empty( $flags['activate'] ) && ! empty( $positional[0] ) ) {
+			$state = $this->plugin_install_replace_state( $positional[0], $flags );
+			if ( '' !== $state['slug'] && ! $state['file'] && ! $state['dir_exists'] ) {
+				return array(
+					'operation' => 'plugin_install_activate:' . $state['slug'],
+					'reason'    => __( 'plugin install --activate installs a plugin from WordPress.org and turns it on, so its code runs on every page of the site straight away. Check the plugin name before approving.', 'vibe-ai' ),
+					'dry_run'   => array(
+						'command'           => 'wp plugin install ' . $state['slug'] . ( ! empty( $flags['version'] ) ? ' --version=' . $flags['version'] : '' ) . ' --activate',
+						'target'            => $state['slug'],
+						'requested_version' => ! empty( $flags['version'] ) ? (string) $flags['version'] : 'latest',
+					),
+				);
+			}
+		}
+
+		// plugin activate turns an installed plugin on, so its code runs on every
+		// request, as REST activation does; without it, plugin install then
+		// plugin activate does what --activate asks for above (#2021). Only when
+		// the handler will activate: a plugin it finds that isn't already on.
+		if ( 'plugin activate' === $command_key && ! empty( $positional[0] ) ) {
+			$file = $this->resolve_plugin_file( $positional[0] );
+			if ( $file && ! is_plugin_active( $file ) ) {
+				$plugins = get_plugins();
+				$data    = isset( $plugins[ $file ] ) ? $plugins[ $file ] : array();
+				return array(
+					'operation' => 'plugin_activate:' . $positional[0],
+					'reason'    => __( 'plugin activate turns the plugin on, so its code runs on every page of the site straight away. Check the plugin name before approving.', 'vibe-ai' ),
+					'dry_run'   => array(
+						'command' => 'wp plugin activate ' . $positional[0],
+						'target'  => $positional[0],
+						'name'    => isset( $data['Name'] ) ? $data['Name'] : $positional[0],
+						'version' => isset( $data['Version'] ) ? $data['Version'] : '?',
+					),
 				);
 			}
 		}
@@ -491,10 +544,13 @@ trait WPVibe_CLI_Security {
 	 */
 	private function drift_sensitive_fields( $operation ) {
 		$map    = array(
-			'plugin_install_force' => array( 'installed_version', 'active' ),
+			'plugin_install_force'          => array( 'installed_version', 'active' ),
+			'plugin_install_force_activate' => array( 'installed_version', 'active' ),
+			// The approval showed the version; an update in between would turn on other code (#2021).
+			'plugin_activate'               => array( 'version' ),
 			// The approve-6.7.1-get-6.7.2 race --expect-version closes for
 			// plugins is closed here by the drift check instead.
-			'core_update'          => array( 'current_version', 'new_version' ),
+			'core_update'                   => array( 'current_version', 'new_version' ),
 		);
 		$prefix = $this->operation_prefix( $operation );
 		return isset( $map[ $prefix ] ) ? $map[ $prefix ] : null;

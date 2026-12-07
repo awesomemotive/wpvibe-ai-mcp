@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.25.1] - 2026-12-07
+
+- Security: Turning a plugin on through WPVibe now waits for your approval, whether it's installed with --activate, reinstalled with --force --activate, or activated afterwards with plugin activate. An approval for plugin activate covers only the version it showed. Thanks to 7ASecurity for the report.
+- Fix: Administrators can read Advanced Product Fields' product settings through WPVibe again. Post meta reads now accept anyone who can edit the post.
+- Fix: Search and replace on tables with a two-column key no longer stops early when many rows match only inside a secret.
+- Fix: The search and replace preview reads large page-builder values in smaller batches, so very large rows no longer end it with a server error.
+- Fix: Search and replace skips a stored value that refers to itself, rather than walking it until the server times out.
+- Fix: Reading a page's HTML on a site behind a server password now reports the password rather than returning its login page as the page.
+- Hardening: Reading a WPForms form or one of its revisions hides the form's secret settings, such as webhook tokens and payment keys, and an update that carries the mask back is refused.
+- Hardening: Database queries hide the content of a WPForms form whose settings hold a secret.
+- Hardening: Database queries hide Wordfence Login Security's two-factor secrets and recovery codes, and another WordPress install's post meta when two sites share one database.
+- Hardening: Content search and edit on post meta hide a secret-named value, as post meta reads do, and refuse an edit that carries the mask back.
+- Hardening: The approval preview of a database write no longer reads plugin secret tables or post meta, which database reads hide.
+- Hardening: Saved WPForms form templates hide their secret settings as forms do, in post reads and content search and edit, and an edit that carries the mask back is refused.
+- Hardening: Listing posts with a search term is refused for WPForms forms, form templates, Customizer drafts and revisions, whose stored content holds settings WPVibe hides, so a search can't be used to guess them.
+
 ## [1.25.0] - 2026-12-03
 
 - Feature: On sites running WP 2FA 4.3 or later, the WPVibe settings page now says when WPVibe's Application Passwords may log in without a second factor, and the site owner can turn that exception off, or back on, with one button. On a multisite network, only a network administrator can turn it back on.
