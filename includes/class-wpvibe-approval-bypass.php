@@ -92,7 +92,7 @@ class WPVibe_Approval_Bypass {
 	}
 
 	/** A browser login, never an application password (the AI's own credential). */
-	private static function is_cookie_session() {
+	public static function is_cookie_session() {
 		if ( did_action( 'application_password_did_authenticate' ) ) {
 			return false;
 		}

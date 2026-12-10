@@ -376,6 +376,8 @@ class WPVibe_CLI {
 		'wpvibe_allow_app_passwords',
 		// Only the wp-admin form turns approval bypass on (WPVibe_Approval_Bypass).
 		'wpvibe_bypass_approvals',
+		// It protects while on, so no AI path may turn it off either (WPVibe_Ask_Published).
+		'wpvibe_ask_published_content',
 		// Loopback hand-off state: the public run routes trust it, so a seeded row would run as the stored admin.
 		'wpvibe_self_update_state',
 		'wpvibe_detached_*',
@@ -478,7 +480,7 @@ class WPVibe_CLI {
 	const SECRET_NAME_PARTS = array(
 		'password', 'passwd', 'passphrase', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'private_key', 'privatekey',
 		'access_key', 'accesskey', 'api_signature', 'license_key', 'licence_key', 'licensekey', 'licencekey',
-		'credential', 'auth_code', 'authcode',
+		'credential', 'auth_code', 'authcode', 'server_key', 'serverkey', 'service_key', 'servicekey',
 	);
 
 	/** Words that end in `pass` without naming a password (#1749). */
@@ -771,7 +773,7 @@ class WPVibe_CLI {
 		'user get'                => 'user get <id|login|email> [--fields=<fields>]',
 		'theme get'               => 'theme get <slug> [--fields=<fields>]',
 		'cron test'               => 'cron test',
-		'theme activate'          => 'theme activate <slug>',
+		'theme activate'          => 'theme activate <slug> (turns the theme on and needs approval)',
 		'theme restore-backup'    => 'theme restore-backup <slug> (puts back the theme WPVibe backed up when a draft was published over it; the version it replaces becomes the backup, so running it again undoes it)',
 		'plugin activate'         => 'plugin activate <slug> (turns the plugin on and needs approval)',
 		'plugin deactivate'       => 'plugin deactivate <slug>',
@@ -807,7 +809,7 @@ class WPVibe_CLI {
 		'rewrite flush'           => 'rewrite flush',
 		'cron event run'          => 'cron event run <hook> [<hook>...]',
 		'cron event delete'       => 'cron event delete <hook> [<hook>...]',
-		'theme install'           => 'theme install <slug> [--version=<version>] [--activate]',
+		'theme install'           => 'theme install <slug> [--version=<version>] [--activate] (--activate turns the new theme on and needs approval)',
 		'theme update'            => 'theme update <slug>... | --all [--exclude=<slugs>] [--dry-run] [--expect-version=<version>] (expect-version is a WPVibe extension, single slug only: refuses if the available update is a different version)',
 		'theme delete'            => 'theme delete <slug> [<slug>...]',
 		'cap add'                 => 'cap add <role> <cap>... [--grant=<true|false>]',

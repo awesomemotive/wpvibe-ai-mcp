@@ -213,6 +213,9 @@ trait WPVibe_CLI_Theme {
 			return $this->error_result( __( 'Theme slug required.', 'vibe-ai' ) );
 		}
 		$slug = sanitize_key( $positional[0] );
+		// install --activate is approval-gated in classify_destructive() (#2061): the approval page already showed what it
+		// installs, so an approved run goes ahead without a second confirmation round-trip, as plugin install does.
+		$confirm_write = $confirm_write || $this->skip_destructive;
 		// --activate also switches themes, so it needs switch_themes before anything is downloaded.
 		$refused = empty( $flags['activate'] ) ? null : $this->theme_switch_refusal( null, $slug );
 		if ( $refused ) {

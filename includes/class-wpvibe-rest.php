@@ -1170,18 +1170,104 @@ class WPVibe_REST {
 		if ( '' !== $app ) {
 			$args['app_id'] = $app;
 		}
+		$fields = self::app_password_fields( $request );
+		if ( is_wp_error( $fields ) ) {
+			return $fields;
+		}
 		$created = WP_Application_Passwords::create_new_application_password( $uid, $args );
 		if ( is_wp_error( $created ) ) {
 			return $created;
 		}
 		// Approval signatures no longer have per-site keys to reset on authorization.
 		list( $password, $item ) = $created;
+		$saved = self::save_app_password_fields( $uid, $password, $item, $args, $fields, $request );
+		if ( is_wp_error( $saved ) ) {
+			// The password would outlive the restriction its field was to set (Kadence Security's Read Only, say).
+			if ( isset( $item['uuid'] ) ) {
+				WP_Application_Passwords::delete_application_password( $uid, $item['uuid'] );
+			}
+			return $saved;
+		}
 		update_option( 'wpvibe_authorization_pending_at', time(), false );
 		return rest_ensure_response( array(
 			'password' => $password,
 			'uuid'     => isset( $item['uuid'] ) ? $item['uuid'] : '',
 			'name'     => isset( $item['name'] ) ? $item['name'] : $args['name'],
 		) );
+	}
+
+	/**
+	 * The fields other plugins register on application passwords (register_rest_field), such as Kadence Security's
+	 * Read Only (#2057), taken from the Approve request as core's route takes them: each field with a schema (not
+	 * readonly) gets its default when absent and is checked and sanitized against it, or by its own `arg_options`
+	 * validate_callback and sanitize_callback when it has them, so a value core would refuse mints nothing. Returns the
+	 * ones with an update_callback, to save once the password exists.
+	 */
+	private static function app_password_fields( $request ) {
+		global $wp_rest_additional_fields;
+		$registered = isset( $wp_rest_additional_fields['application-password'] ) && is_array( $wp_rest_additional_fields['application-password'] ) ? $wp_rest_additional_fields['application-password'] : array();
+		$fields     = array();
+		$core       = self::core_app_password_request( $request );
+		foreach ( $registered as $name => $field ) {
+			$schema = isset( $field['schema'] ) && is_array( $field['schema'] ) && empty( $field['schema']['readonly'] ) ? $field['schema'] : array();
+			$value  = $request->get_param( $name );
+			if ( null === $value && array_key_exists( 'default', $schema ) ) {
+				$value = $schema['default'];
+			}
+			if ( null === $value ) {
+				continue;
+			}
+			if ( $schema ) {
+				// Core puts a field's arg_options over its schema's checks, so the plugin's own callbacks run instead, given the
+				// request core's /users/me/ route would.
+				$opts  = isset( $schema['arg_options'] ) && is_array( $schema['arg_options'] ) ? $schema['arg_options'] : array();
+				$valid = ! empty( $opts['validate_callback'] ) && is_callable( $opts['validate_callback'] )
+					? call_user_func( $opts['validate_callback'], $value, $core, $name )
+					: rest_validate_value_from_schema( $value, $schema, $name );
+				if ( ! is_wp_error( $valid ) && false !== $valid ) {
+					$value = ! empty( $opts['sanitize_callback'] ) && is_callable( $opts['sanitize_callback'] )
+						? call_user_func( $opts['sanitize_callback'], $value, $core, $name )
+						: rest_sanitize_value_from_schema( $value, $schema, $name );
+					$valid = is_wp_error( $value ) ? $value : true;
+				}
+				if ( is_wp_error( $valid ) || false === $valid ) {
+					/* translators: %s: the parameter's name. */
+					return new WP_Error( 'rest_invalid_param', sprintf( __( 'Invalid parameter(s): %s', 'vibe-ai' ), $name ), array( 'status' => 400, 'params' => array( $name => is_wp_error( $valid ) ? $valid->get_error_message() : __( 'Invalid parameter.', 'vibe-ai' ) ) ) );
+				}
+			}
+			if ( ! empty( $field['update_callback'] ) ) {
+				$fields[ $name ] = $value;
+			}
+		}
+		return $fields;
+	}
+
+	/**
+	 * Saves them and fires core's after-insert action, with the item and the request core's /users/me/ route would
+	 * pass: the whole Approve request, its sanitized values, and user_id `me`, which a body value never overrides.
+	 */
+	private static function save_app_password_fields( $uid, $password, $item, array $args, array $fields, $request ) {
+		global $wp_rest_additional_fields;
+		$core = self::core_app_password_request( $request, array_merge( $args, $fields ) );
+		$stored = isset( $item['uuid'] ) ? WP_Application_Passwords::get_user_application_password( $uid, $item['uuid'] ) : null;
+		$item   = $stored ? $stored : $item;
+		$item['new_password'] = WP_Application_Passwords::chunk_password( $password );
+		foreach ( $fields as $name => $value ) {
+			$result = call_user_func( $wp_rest_additional_fields['application-password'][ $name ]['update_callback'], $value, $item, $name, $core, 'application-password' );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+		do_action( 'rest_after_insert_application_password', $item, $core, true );
+		return true;
+	}
+
+	/** The request core's /users/me/ route would pass: the Approve request's params, with user_id `me`, which a body value never overrides. */
+	private static function core_app_password_request( $request, array $values = array() ) {
+		$core = new WP_REST_Request( 'POST', '/wp/v2/users/me/application-passwords' );
+		$core->set_url_params( array( 'user_id' => 'me' ) );
+		$core->set_body_params( array_merge( array_diff_key( (array) $request->get_params(), array( 'user_id' => true ) ), $values ) );
+		return $core;
 	}
 
 	/** run-approved: capability, then the Worker's per-op proof once a key exists. */

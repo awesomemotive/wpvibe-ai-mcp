@@ -48,9 +48,12 @@ $wpvibe_uninstall_site = function () {
 		'wpvibe_op_proof_minter',
 		'wpvibe_op_proof_pending_minter',
 		'wpvibe_bypass_approvals',
+		'wpvibe_ask_published_content',
 		'wpvibe_self_update_state',
 		'wpvibe_last_draft_event',
 	);
+	// The setting puts back a delete it did not make; uninstall's own delete has to stay deleted.
+	remove_action( 'delete_option_wpvibe_ask_published_content', array( 'WPVibe_Ask_Published', 'restore_after_delete' ) );
 	foreach ( $options as $option ) {
 		delete_option( $option );
 	}

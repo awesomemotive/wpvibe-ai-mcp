@@ -241,6 +241,24 @@ trait WPVibe_CLI_Option {
 	}
 
 
+	/**
+	 * Hiding WPVibe is refused while WP 2FA applies to its passwords (#2027); unhiding never is. The value is judged as it
+	 * will be stored and read back: WordPress stores the JSON number -0.0 as "-0", which reads as hidden.
+	 */
+	private function white_label_hide_refusal( $key, $value ) {
+		if ( ! class_exists( 'WPVibe_White_Label' ) || null === self::match_option_name( $key, array( WPVibe_White_Label::OPTION ) )
+			|| ! WPVibe_White_Label::truthy( is_scalar( $value ) ? (string) $value : $value ) ) {
+			return '';
+		}
+		return WPVibe_White_Label::hide_refusal();
+	}
+
+	/** white_label_hide_refusal() for the raw command-line value, parsed as the handler parses it; '' if it doesn't parse. */
+	private function white_label_hide_refusal_raw( $key, $raw, $flags ) {
+		$parsed = $this->parse_option_value( $raw, $flags, $key );
+		return isset( $parsed['error'] ) ? '' : $this->white_label_hide_refusal( $key, $parsed['value'] );
+	}
+
 	private function handle_option_update( $positional, $flags ) {
 		if ( count( $positional ) < 2 ) {
 			return $this->error_result( __( 'Usage: option update {key} {value} [--format=json|plaintext]', 'vibe-ai' ) );
@@ -281,6 +299,10 @@ trait WPVibe_CLI_Option {
 		$value = $parsed['value'];
 		if ( self::holds_secret_mask( $positional[1] ) || self::holds_secret_mask( $value ) ) {
 			return $this->error_result( self::secret_mask_write_refusal( $key ) );
+		}
+		$refusal = $this->white_label_hide_refusal( $key, $value );
+		if ( '' !== $refusal ) {
+			return $this->error_result( $refusal );
 		}
 
 		// Type-shape guard: silently flipping an option between scalar and
@@ -358,6 +380,10 @@ trait WPVibe_CLI_Option {
 		$value = $parsed['value'];
 		if ( self::holds_secret_mask( $positional[1] ) || self::holds_secret_mask( $value ) ) {
 			return $this->error_result( self::secret_mask_write_refusal( $key ) );
+		}
+		$refusal = $this->white_label_hide_refusal( $key, $value );
+		if ( '' !== $refusal ) {
+			return $this->error_result( $refusal );
 		}
 
 		$autoload = 'yes';
@@ -573,6 +599,13 @@ trait WPVibe_CLI_Option {
 		$key = $positional[1];
 		if ( null !== self::match_option_name( $key, self::BLOCKED_OPTIONS ) ) {
 			return $this->error_result( $this->blocked_option_message( $key, 'patched' ) );
+		}
+		// The white-label option is a flag: any patch that leaves a value leaves an array, which reads as hidden (#2027).
+		if ( 'delete' !== ( $positional[0] ?? '' ) ) {
+			$refusal = $this->white_label_hide_refusal( $key, 1 );
+			if ( '' !== $refusal ) {
+				return $this->error_result( $refusal );
+			}
 		}
 		$boundary = $this->reject_bad_option_name( $key );
 		if ( $boundary ) {
@@ -976,6 +1009,9 @@ trait WPVibe_CLI_Option {
 		}
 		if ( 'wpvibe_bypass_approvals' === $canonical ) {
 			return ' ' . __( 'Only a site administrator can change "Dangerously bypass approvals", on the WPVibe page in wp-admin.', 'vibe-ai' );
+		}
+		if ( WPVibe_Ask_Published::OPTION === $canonical ) {
+			return ' ' . __( 'Only a site administrator can change "Ask before changing published content", on the WPVibe page in wp-admin.', 'vibe-ai' );
 		}
 		if ( 'auto_update_plugins' === $canonical ) {
 			return ' ' . __( 'To change plugin auto-updates, use `plugin auto-updates enable <slug>` or `plugin auto-updates disable <slug>` instead.', 'vibe-ai' );

@@ -171,6 +171,57 @@ trait WPVibe_CLI_Security {
 						'target'  => $positional[0],
 						'name'    => isset( $data['Name'] ) ? $data['Name'] : $positional[0],
 						'version' => isset( $data['Version'] ) ? $data['Version'] : '?',
+						'file'    => $file,
+					),
+				);
+			}
+		}
+
+		// theme activate turns a theme on, so its functions.php runs on every page,
+		// as plugin activate does (#2061). Only when the handler will switch: an
+		// installed theme that isn't the active one and that this user may switch
+		// to. A WPVibe draft is refused by the handler (it ships through
+		// publish_draft_theme), so it never gets a prompt.
+		if ( 'theme activate' === $command_key && ! empty( $positional[0] ) ) {
+			$slug  = (string) $positional[0];
+			$theme = null === $this->theme_path_refusal( $slug ) && ! $this->draft_activation_refusal( $slug ) ? wp_get_theme( $slug ) : null;
+			if ( $theme && $theme->exists() && get_stylesheet() !== $slug && ! $this->theme_switch_refusal( $theme, $slug ) ) {
+				$dry_run = array(
+					'command' => 'wp theme activate ' . $slug,
+					'target'  => $slug,
+					'name'    => '' !== (string) $theme->get( 'Name' ) ? (string) $theme->get( 'Name' ) : $slug,
+					'version' => '' !== (string) $theme->get( 'Version' ) ? (string) $theme->get( 'Version' ) : '?',
+				);
+				// A child theme runs its parent's code too, so the approval names the parent.
+				if ( (string) $theme->get_template() !== (string) $theme->get_stylesheet() ) {
+					$dry_run['parent'] = (string) $theme->get_template();
+				}
+				return array(
+					'operation' => 'theme_activate:' . $slug,
+					'reason'    => __( 'theme activate turns the theme on, so its code runs on every page of the site straight away. Check the theme name before approving.', 'vibe-ai' ),
+					'dry_run'   => $dry_run,
+				);
+			}
+		}
+
+		// theme install --activate puts a theme from WordPress.org on the site and
+		// turns it on in one call (#2061). Only when the handler will install:
+		// core refuses a folder with files in it, in the default theme root it
+		// installs into (an empty folder, or the same theme in another registered
+		// root, does not stop it). A folder that cannot be listed asks.
+		if ( 'theme install' === $command_key && ! empty( $flags['activate'] ) && ! empty( $positional[0] ) ) {
+			$slug     = sanitize_key( $positional[0] );
+			$dir      = trailingslashit( get_theme_root() ) . $slug;
+			$entries  = is_dir( $dir ) ? scandir( $dir ) : array();
+			$occupied = is_array( $entries ) && array_diff( $entries, array( '.', '..' ) );
+			if ( '' !== $slug && ! $occupied && ! $this->theme_switch_refusal( null, $slug ) ) {
+				return array(
+					'operation' => 'theme_install_activate:' . $slug,
+					'reason'    => __( 'theme install --activate installs a theme from WordPress.org and turns it on, so its code runs on every page of the site straight away. Check the theme name before approving.', 'vibe-ai' ),
+					'dry_run'   => array(
+						'command'           => 'wp theme install ' . $slug . ( ! empty( $flags['version'] ) ? ' --version=' . $flags['version'] : '' ) . ' --activate',
+						'target'            => $slug,
+						'requested_version' => ! empty( $flags['version'] ) ? (string) $flags['version'] : 'latest',
 					),
 				);
 			}
@@ -353,7 +404,10 @@ trait WPVibe_CLI_Security {
 		if ( in_array( $command_key, array( 'option update', 'option add' ), true )
 			&& class_exists( 'WPVibe_White_Label' )
 			&& null !== self::match_option_name( $positional[0] ?? '', array( WPVibe_White_Label::OPTION ) )
-			&& WPVibe_White_Label::truthy( $positional[1] ?? '' ) ) {
+			&& WPVibe_White_Label::truthy( $positional[1] ?? '' )
+			// The handler refuses it while WP 2FA applies to WPVibe (#2027): an approval would only burn a click. Judged on the
+			// value the handler parses, so a value it lets through is never spared the approval.
+			&& '' === $this->white_label_hide_refusal_raw( $positional[0], $positional[1] ?? '', $flags ) ) {
 			return array(
 				'operation' => 'white_label_enable',
 				'reason'    => __( 'Hides every WPVibe surface in this WordPress dashboard for ALL users: admin menu, dashboard widget, Plugins list entry, editor sidebar, and the Approval Log. The site stays fully manageable through AI, and WordPress auto-updates are switched on for the plugin so it stays current while hidden. It unhides automatically if the site is disconnected for 30 days.', 'vibe-ai' ),
@@ -546,8 +600,12 @@ trait WPVibe_CLI_Security {
 		$map    = array(
 			'plugin_install_force'          => array( 'installed_version', 'active' ),
 			'plugin_install_force_activate' => array( 'installed_version', 'active' ),
-			// The approval showed the version; an update in between would turn on other code (#2021).
-			'plugin_activate'               => array( 'version' ),
+			// The approval showed the version; an update in between would turn on other code (#2021). The file: the name
+			// typed can find another plugin by then, at the same version (#2062).
+			'plugin_activate'               => array( 'file', 'version' ),
+			// The approval showed the theme's name, version and parent; another theme in that folder, an update, or a
+			// new parent refuses (#2061).
+			'theme_activate'                => array( 'name', 'version', 'parent' ),
 			// The approve-6.7.1-get-6.7.2 race --expect-version closes for
 			// plugins is closed here by the drift check instead.
 			'core_update'                   => array( 'current_version', 'new_version' ),
@@ -571,10 +629,10 @@ trait WPVibe_CLI_Security {
 	}
 
 	// Refusal text reaches the AI conversation; site-derived values (plugin
-	// Version headers) must stay identifier-shaped there.
+	// Version headers, a plugin's file) must stay identifier-shaped there.
 	private function drift_display( $value ) {
 		$value = $this->drift_comparable( $value );
-		return preg_match( '/^[A-Za-z0-9._?-]{0,40}$/', $value ) ? $value : '?';
+		return preg_match( '/^[A-Za-z0-9._?\/-]{0,80}$/', $value ) ? $value : '?';
 	}
 
 
@@ -1530,6 +1588,15 @@ trait WPVibe_CLI_Security {
 			$preview['note'] = __( 'Affected-row preview skipped: the statement reads a protected table or uses SQL the preview does not run.', 'vibe-ai' );
 			return $preview;
 		}
+		// The read path also masks a posts table's forms that hold a secret (#1998); a count over this WHERE would test their content.
+		$doubt = preg_match( '/[\x80-\xFF][\\\\`]/', $sql ) && preg_match( '/posts/i', $sql ) && $this->sql_may_read_post_content( $sql );
+		foreach ( in_array( $keyword, array( 'DELETE', 'UPDATE' ), true ) ? array( true, false ) : array() as $backslash ) {
+			$refs = $doubt ? null : $this->sql_secret_table_refs( $this->sql_identifier_tokens( $sql, $backslash, true ), $sql );
+			if ( ! is_array( $refs ) || $refs ) {
+				$preview['note'] = __( 'Affected-row preview skipped: the statement reads a protected table or uses SQL the preview does not run.', 'vibe-ai' );
+				return $preview;
+			}
+		}
 		// A comment outside a string can hide or re-join SQL around the splice below.
 		if ( preg_match( '/--|#|\/\*/', $this->sql_mask_literals( trim( $sql ) ) ) ) {
 			$preview['note'] = __( 'Affected-row preview skipped: the statement contains SQL comments.', 'vibe-ai' );
@@ -1545,6 +1612,11 @@ trait WPVibe_CLI_Security {
 		if ( 'DELETE' === $keyword && preg_match( '/^DELETE\s+FROM\s+(`\w+`|\w+)(\s.*)?$/is', trim( $sql ), $m ) ) {
 			$table = trim( $m[1], '`' );
 			$rest  = isset( $m[2] ) ? trim( rtrim( $m[2], '; ' ) ) : '';
+			// Only an alias and the row filters: a JOIN's columns would reach the sample's masking in place of the row's own.
+			if ( '' !== $rest && ! preg_match( '/^(?:(?:AS\s+)?\w+\s+)?(?:WHERE|ORDER\s+BY|LIMIT)\b/i', $rest ) ) {
+				$preview['note'] = __( 'Affected-row preview skipped: the statement could not be safely parsed for preview.', 'vibe-ai' );
+				return $preview;
+			}
 			$count_sql = "SELECT COUNT(*) FROM (SELECT 1 FROM `{$table}` {$rest} LIMIT " . ( $cap + 1 ) . ") AS subq";
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$count = $this->preview_sql_safe( $count_sql ) ? $this->db_query_call( 'get_var', $count_sql ) : null; // nosemgrep: direct-db-query
@@ -1560,7 +1632,7 @@ trait WPVibe_CLI_Security {
 				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$sample = $this->preview_sql_safe( $sample_sql ) ? $this->db_query_call( 'get_results', $sample_sql, ARRAY_A ) : null; // nosemgrep: direct-db-query
 				if ( $sample && empty( $wpdb->last_error ) ) {
-					$preview['sample_rows'] = $this->trim_sample_rows( $sample );
+					$preview['sample_rows'] = $this->trim_sample_rows( $this->mask_sample_post_rows( $sample ) );
 				}
 			} else {
 				$preview['note'] = __( 'Could not preview affected rows (SQL parse failure). Execution will attempt the literal DELETE.', 'vibe-ai' );
@@ -1571,7 +1643,12 @@ trait WPVibe_CLI_Security {
 		// a SET value is never spliced into preview SQL (security audit 10-20, #2.2 review).
 		$trimmed = trim( $sql );
 		if ( 'UPDATE' === $keyword && preg_match( '/^UPDATE\s+(`\w+`|\w+)\s+SET\s+.+?(\s+WHERE\s+.*)?$/is', $this->sql_mask_literals( $trimmed ), $m, PREG_OFFSET_CAPTURE ) ) {
-			$table = trim( substr( $trimmed, $m[1][1], strlen( $m[1][0] ) ), '`' );
+			// The masked copy reads ```t``` as one quoted name; only a plain or singly quoted name is the table the checks above saw.
+			if ( ! preg_match( '/^(`?)(\w+)\1$/', substr( $trimmed, $m[1][1], strlen( $m[1][0] ) ), $tm ) ) {
+				$preview['note'] = __( 'Affected-row preview skipped: the statement could not be safely parsed for preview.', 'vibe-ai' );
+				return $preview;
+			}
+			$table = $tm[2];
 			$where = isset( $m[2] ) && -1 !== $m[2][1] ? trim( rtrim( substr( $trimmed, $m[2][1] ), '; ' ) ) : '';
 			$count_sql = "SELECT COUNT(*) FROM (SELECT 1 FROM `{$table}` {$where} LIMIT " . ( $cap + 1 ) . ") AS subq";
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -1590,7 +1667,7 @@ trait WPVibe_CLI_Security {
 				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$sample = $this->preview_sql_safe( $sample_sql ) ? $this->db_query_call( 'get_results', $sample_sql, ARRAY_A ) : null; // nosemgrep: direct-db-query
 				if ( $sample && empty( $wpdb->last_error ) ) {
-					$preview['sample_rows'] = $this->trim_sample_rows( $sample );
+					$preview['sample_rows'] = $this->trim_sample_rows( $this->mask_sample_post_rows( $sample ) );
 				}
 			} else {
 				$preview['note'] = __( 'Could not preview affected rows (SQL parse failure). Execution will attempt the literal UPDATE.', 'vibe-ai' );
@@ -1600,6 +1677,38 @@ trait WPVibe_CLI_Security {
 		return $preview;
 	}
 
+
+	/**
+	 * Sample rows of a posts table with what the read path masks masked (#2040): the post_content of a WPForms form, form
+	 * template or form revision holding a secret-named setting, whole, as db query reads it (#1998), and a Customizer
+	 * draft's setting values, as post get shows them (#1781). Told by the row's columns, so a multisite site's or another
+	 * install's posts table counts too.
+	 *
+	 * @param array $rows Rows from $wpdb->get_results( ..., ARRAY_A ).
+	 * @return array
+	 */
+	private function mask_sample_post_rows( $rows ) {
+		if ( ! is_array( $rows ) ) {
+			return $rows;
+		}
+		foreach ( $rows as $i => $row ) {
+			if ( ! is_array( $row ) || ! isset( $row['post_type'], $row['post_content'] ) ) {
+				continue;
+			}
+			$type    = (string) $row['post_type'];
+			$content = (string) $row['post_content'];
+			if ( 'customize_changeset' === $type ) {
+				$rows[ $i ]['post_content'] = self::mask_changeset_content( $content );
+				continue;
+			}
+			// A form, a form template or a revision of one, as post get tells them; a revision in another install's table by its JSON.
+			$form = self::holds_form_json( (object) $row ) || ( 'revision' === $type && is_array( json_decode( $content, true ) ) );
+			if ( $form && WPVibe_Content_Ops::masked_form_content( $content ) !== $content ) {
+				$rows[ $i ]['post_content'] = WPVibe_CLI::SECRET_ROW_MASK;
+			}
+		}
+		return $rows;
+	}
 
 	/**
 	 * Truncate long string values in dry-run sample rows so a preview of a wide

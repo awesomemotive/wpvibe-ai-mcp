@@ -84,6 +84,23 @@ class WPVibe_White_Label {
 	}
 
 	/**
+	 * Why WPVibe can't be hidden now, or '' (#2027). With WP 2FA applied to WPVibe's Application Passwords, hiding takes
+	 * away the WPVibe page, where that is turned back, while an AI on an account with 2FA set up can't connect to unhide it.
+	 *
+	 * @return string
+	 */
+	public static function hide_refusal() {
+		if ( ! class_exists( 'WPVibe_App_Password_Policy' ) || ! get_option( WPVibe_App_Password_Policy::WP2FA_OFF )
+			|| ! WPVibe_App_Password_Policy::wp2fa_blocks_api_logins() ) {
+			return '';
+		}
+		$why = __( 'WPVibe can\'t be hidden while WP 2FA applies to WPVibe\'s Application Passwords: the WPVibe page, where that is turned back, would be hidden too, and your AI usually can\'t connect with an account that has 2FA set up to unhide it.', 'vibe-ai' );
+		return $why . ' ' . ( WPVibe_App_Password_Policy::can_restore_wp2fa_exception()
+			? __( 'Let WPVibe past WP 2FA on the WPVibe page first.', 'vibe-ai' )
+			: __( 'A network administrator has to let WPVibe past WP 2FA here first.', 'vibe-ai' ) );
+	}
+
+	/**
 	 * Remove the WPVibe row from the plugins.php list table. wp-admin only:
 	 * WP-CLI applies the all_plugins filter too, and there the row must stay
 	 * visible — shell access is a documented recovery path, and hiding it

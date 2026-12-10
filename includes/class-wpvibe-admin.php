@@ -102,6 +102,10 @@ class WPVibe_Admin {
 		if ( ! WPVibe_White_Label::site_is_connected() ) {
 			wp_die( esc_html__( 'White label mode requires an active WPVibe connection. Connect the site first.', 'vibe-ai' ), 400 );
 		}
+		$refusal = WPVibe_White_Label::hide_refusal();
+		if ( '' !== $refusal ) {
+			wp_die( esc_html( $refusal ), 400 );
+		}
 
 		update_option( WPVibe_White_Label::OPTION, 1 );
 		wp_safe_redirect( admin_url() );
@@ -480,6 +484,9 @@ class WPVibe_Admin {
 					<strong><?php esc_html_e( 'White label', 'vibe-ai' ); ?></strong>
 					<p><?php esc_html_e( 'Hide WPVibe everywhere in this WordPress dashboard: the admin menu, dashboard widget, Plugins list entry, and editor sidebar. For agencies managing this site for a client. The site stays connected and fully manageable through your AI.', 'vibe-ai' ); ?></p>
 					<p class="wpvibe-white-label-warning"><?php esc_html_e( 'Once hidden, this page is gone too. To bring WPVibe back, ask your AI to disable white label mode (or delete the wpvibe_hide_from_admins option via WP-CLI). If the site goes 30 days without WPVibe activity, the plugin reappears on its own. WordPress auto-updates are turned on for WPVibe, if your account may change plugin updates, so it stays current while hidden.', 'vibe-ai' ); ?></p>
+					<?php if ( '' !== WPVibe_White_Label::hide_refusal() ) : ?>
+					<p><?php echo esc_html( WPVibe_White_Label::hide_refusal() ); ?></p>
+					<?php else : ?>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 						<input type="hidden" name="action" value="wpvibe_white_label" />
 						<input type="hidden" name="enable" value="1" />
@@ -488,12 +495,15 @@ class WPVibe_Admin {
 								<?php esc_html_e( 'Hide WPVibe from wp-admin', 'vibe-ai' ); ?>
 							</button>
 					</form>
+					<?php endif; ?>
 				</div>
 				<?php endif; ?>
 
 				<?php echo WPVibe_Live_Reload::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
 
 				<?php echo WPVibe_Approval_Bypass::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
+
+				<?php echo WPVibe_Ask_Published::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
 
 				<?php if ( $connected ) : ?>
 					<?php echo WPVibe_Uninstall_Notice::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>

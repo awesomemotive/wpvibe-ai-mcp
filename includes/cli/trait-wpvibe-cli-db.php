@@ -675,7 +675,8 @@ trait WPVibe_CLI_Db {
 	 * with none of them never sees a form's JSON, so the form lookup is skipped (#1998); a false match only costs the lookup.
 	 */
 	private function sql_may_read_post_content( $sql ) {
-		return (bool) preg_match( '/post_content|\*|\bTABLE\b/i', (string) $sql );
+		// COUNT(*) reads no column (#2025); any other `*` may be a column list.
+		return (bool) preg_match( '/post_content|\*|\bTABLE\b/i', (string) preg_replace( '/\bCOUNT\s*\(\s*\*\s*\)/i', 'COUNT(1)', (string) $sql ) );
 	}
 
 	/**
@@ -690,15 +691,17 @@ trait WPVibe_CLI_Db {
 	 * holds a secret-named setting (a webhook token, a payment key), the settings post get and content/search mask
 	 * (WPVibe_Content_Ops::masked_form_content). Returns null when there is none, so the table reads as written;
 	 * ['ids' => [...], 'all' => null]; past the row cap or the time budget ['ids' => [], 'all' => <the candidate SQL>]
-	 * to mask every form row; 'unknown' when the lookup failed, so the read is refused instead of running raw.
+	 * to mask every form row; 'unknown' when the lookup failed, so the read is refused instead of running raw. $schema:
+	 * another database the table is in (#2062), as typed; '' for this one.
 	 */
-	private function form_secret_rows( $table ) {
+	private function form_secret_rows( $table, $schema = '' ) {
 		global $wpdb;
 		$table = (string) $table;
-		if ( array_key_exists( $table, $this->form_secret_rows ) ) {
-			return $this->form_secret_rows[ $table ];
+		$key   = '' === (string) $schema ? $table : $schema . "\0" . $table; // A NUL never names a table: no clash with `a.b`.
+		if ( array_key_exists( $key, $this->form_secret_rows ) ) {
+			return $this->form_secret_rows[ $key ];
 		}
-		$t         = $this->esc_sql_ident( $table );
+		$t         = ( '' === (string) $schema ? '' : $this->esc_sql_ident( $schema ) . '.' ) . $this->esc_sql_ident( $table );
 		$forms     = "`post_type` IN ('wpforms', 'wpforms-template')";
 		$candidate = "({$forms} OR (`post_type` = 'revision' AND `post_parent` IN (SELECT `ID` FROM {$t} WHERE {$forms})))";
 		$cap       = 1000;
@@ -706,22 +709,42 @@ trait WPVibe_CLI_Db {
 		$error     = (string) $wpdb->last_error;
 		$wpdb->last_error = '';
 		$this->db_query_read_timeout( 30 ); // The same limit as the read itself.
-		$rows   = $this->db_query_call( 'get_results', "SELECT `ID` AS id, LEFT(`post_content`, {$max_bytes}) AS c FROM {$t} WHERE {$candidate} LIMIT " . ( $cap + 1 ), ARRAY_A );
+		$rows   = $this->db_query_call( 'get_results', "SELECT `ID` AS id FROM {$t} WHERE {$candidate} LIMIT " . ( $cap + 1 ), ARRAY_A );
 		$failed = ! is_array( $rows ) || '' !== (string) $wpdb->last_error;
 		$this->db_query_read_timeout( 0 );
-		$wpdb->last_error = $error;
 		$all = array( 'ids' => array(), 'all' => $candidate );
 		if ( $failed ) {
-			$found = 'unknown';
+			$wpdb->last_error = $error;
+			$found            = 'unknown';
 		} elseif ( count( $rows ) > $cap ) {
-			$found = $all;
+			$wpdb->last_error = $error;
+			$found            = $all;
 		} else {
+			// Their content a few rows at a time: LEFT counts characters, so one row can be about 256 KB (#2025).
+			$batches = array_chunk( array_values( array_filter( array_map( function ( $row ) {
+				return (int) ( is_array( $row ) && isset( $row['id'] ) ? $row['id'] : 0 );
+			}, $rows ) ) ), 16 );
+			$rows = function () use ( $batches, $t, $max_bytes, &$failed ) {
+				global $wpdb;
+				foreach ( $batches as $batch ) {
+					$this->db_query_read_timeout( 30 );
+					$read   = $this->db_query_call( 'get_results', "SELECT `ID` AS id, LEFT(`post_content`, {$max_bytes}) AS c FROM {$t} WHERE `ID` IN (" . implode( ', ', $batch ) . ')', ARRAY_A );
+					$failed = ! is_array( $read ) || '' !== (string) $wpdb->last_error; // Before the reset, which clears it.
+					$this->db_query_read_timeout( 0 );
+					if ( $failed ) {
+						return;
+					}
+					foreach ( $read as $row ) {
+						yield $row;
+					}
+				}
+			};
 			// The same budget as the options lookup (#1752): past it every form row is masked.
 			$deadline = microtime( true ) + max( 0.0, (float) apply_filters( 'wpvibe_db_query_secret_scan_seconds', 5.0 ) );
 			$ids      = array();
 			WPVibe_CLI::mask_deadline( $deadline );
 			try {
-				foreach ( $rows as $row ) {
+				foreach ( $rows() as $row ) {
 					$id      = (int) ( is_array( $row ) && isset( $row['id'] ) ? $row['id'] : 0 );
 					$content = (string) ( is_array( $row ) && isset( $row['c'] ) ? $row['c'] : '' );
 					if ( $id <= 0 ) {
@@ -738,10 +761,11 @@ trait WPVibe_CLI_Db {
 				}
 			} finally {
 				WPVibe_CLI::mask_deadline( 0 );
+				$wpdb->last_error = $error;
 			}
-			$found = null === $ids ? $all : ( $ids ? array( 'ids' => array_keys( $ids ), 'all' => null ) : null );
+			$found = $failed ? 'unknown' : ( null === $ids ? $all : ( $ids ? array( 'ids' => array_keys( $ids ), 'all' => null ) : null ) );
 		}
-		$this->form_secret_rows[ $table ] = $found;
+		$this->form_secret_rows[ $key ] = $found;
 		return $found;
 	}
 
@@ -951,9 +975,11 @@ trait WPVibe_CLI_Db {
 				$kind = 'postmeta'; // Masked on reads (#1746); a write's preview skips it (#1930), approvals as before.
 			}
 			if ( null === $kind && $this->sql_may_read_post_content( $sql ) ) {
-				// This site's posts, or another install's in this database (as #1933 for post meta): only where a WPForms form holds a secret (#1998).
-				$posts = $this->is_posts_table( $t[1] ) ? 'posts' : $this->other_install_secret_kind( $t[1], 'posts' );
-				$forms = 'posts' === $posts ? $this->form_secret_rows( $t[1] ) : $posts;
+				// This site's posts, another install's in this database (as #1933 for post meta), or another database's (#2062):
+				// only where a WPForms form holds a secret (#1998). Another database's are looked up there, never in this one.
+				$schema = $this->other_schema_secret_kind( $tokens, $i, 'posts' );
+				$posts  = null !== $schema ? $schema : ( $this->is_posts_table( $t[1] ) ? 'posts' : $this->other_install_secret_kind( $t[1], 'posts' ) );
+				$forms  = 'posts' === $posts ? $this->form_secret_rows( $t[1], null !== $schema ? (string) $tokens[ $i - 2 ][1] : '' ) : $posts;
 				$kind  = null === $forms ? null : ( 'unknown' === $forms ? 'unknown' : 'posts' );
 			}
 			if ( null === $kind ) {

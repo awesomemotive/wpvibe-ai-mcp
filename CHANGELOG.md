@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.25.2] - 2026-12-10
+
+- Fix: Approving WPVibe's connection keeps the choices other plugins add to Application Passwords, such as Kadence Security's Read Only setting.
+- Fix: Restoring a theme backup stops before it changes anything when the theme's files belong to another account on the server, so their owner and permissions aren't lost. Use your host's deploy or rollback instead.
+- Fix: Database reads of the posts table use much less memory when checking WPForms forms, and counting rows with COUNT(*) skips that check.
+- Hardening: White label mode can't hide WPVibe while WP 2FA applies to WPVibe's Application Passwords, because you could be locked out of the page that turns it back on.
+- Hardening: Option reads hide settings named like a server key or service key, such as a Firebase server key.
+- Hardening: The approval preview of a database write hides WPForms form content and Customizer draft settings, as database reads do.
+- Hardening: Database queries hide the content of WPForms forms in another database's posts table too.
+- Hardening: An approval for plugin activate covers only the plugin file it showed.
+- Hardening: Switching themes with theme activate, or installing a theme with --activate, asks for your approval first, as activating a plugin does. A theme's code runs on every page.
+- Hardening: The approval preview of a database write gives no row count when its filter could test the content of a WPForms form, and skips statements it can't safely read.
+- Hardening: Approving WPVibe's connection runs other plugins' own checks on their Application Password settings, and removes the new password if one of those settings can't be saved.
+- Hardening: A theme restore that stops names an unusual file only by its theme folder.
+- Hardening: Groundwork for an upcoming "Ask before changing published content" setting. Nothing changes on your site yet.
+- Fix: The documentation link in the password gate advice opens the right page instead of running into the closing bracket.
+
 ## [1.25.1] - 2026-12-07
 
 - Security: Turning a plugin on through WPVibe now waits for your approval, whether it's installed with --activate, reinstalled with --force --activate, or activated afterwards with plugin activate. An approval for plugin activate covers only the version it showed. Thanks to 7ASecurity for the report.

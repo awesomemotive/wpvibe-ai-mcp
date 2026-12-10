@@ -250,6 +250,12 @@ class WPVibe_Theme_Backup {
 			self::remove( $staging );
 			return $extracted;
 		}
+		$owned = is_dir( $live ) ? self::owned_elsewhere( $live, $staging ) : null;
+		if ( null !== $owned ) {
+			self::remove( $staging );
+			/* translators: 1: theme folder, 2: the first file or folder another account owns */
+			return self::error( 'theme_owned_elsewhere', sprintf( __( 'The files of \'%1$s\' belong to another account on the server than the one WordPress runs as, or WordPress can\'t read them all (\'%2$s\' is one). A restore would replace them with copies WordPress owns, losing their owner, group and permissions, so nothing was restored. Put the backup back with the host\'s own deploy or rollback.', 'vibe-ai' ), WPVibe_Draft_Theme::site_relative( $live ), self::shown_theme_path( $owned, $live ) ), 409 );
+		}
 		$archived = '';
 		if ( is_dir( $live ) ) {
 			// Not pruned yet: the archive being restored must outlive a failed swap.
@@ -915,6 +921,45 @@ class WPVibe_Theme_Backup {
 		}
 		rsort( $out );
 		return $out;
+	}
+
+	/** How a file's owner is read: its numeric uid, or false when it can't be read (test seam). */
+	private static $owner_of = 'fileowner';
+
+	/**
+	 * A path from inside the live theme, for a message the AI reads. Whoever made the theme named its files, so a name
+	 * that isn't plain path characters, or is longer than 80, shows as the theme folder and '?' (#2094).
+	 */
+	private static function shown_theme_path( $path, $live ) {
+		$shown = WPVibe_Draft_Theme::site_relative( $path );
+		return preg_match( '#^[A-Za-z0-9._/-]{1,80}$#', $shown ) ? $shown : WPVibe_Draft_Theme::site_relative( $live ) . '/?';
+	}
+
+	/**
+	 * The first path in the live theme, its folder included, whose owner's uid is not that of $staging, the folder this
+	 * request just extracted as PHP's account (#2042): the swap would give every file to that account, and PHP can't hand
+	 * them back. Uids, not names, so root and an account with no passwd entry are told apart. A path that can't be read
+	 * counts as another account's. Null when PHP's account owns them all. Links are skipped.
+	 */
+	private static function owned_elsewhere( $live, $staging ) {
+		$owner = function ( $path ) {
+			return @call_user_func( self::$owner_of, $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- an unreadable path is reported as false.
+		};
+		$php = $owner( $staging );
+		if ( false === $php || $owner( $live ) !== $php ) {
+			return $live;
+		}
+		try {
+			$it = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $live, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::SELF_FIRST );
+			foreach ( $it as $file ) {
+				if ( ! $file->isLink() && $owner( $file->getPathname() ) !== $php ) {
+					return $file->getPathname();
+				}
+			}
+		} catch ( \UnexpectedValueException $e ) {
+			return $live;
+		}
+		return null;
 	}
 
 	/** Every regular file under a folder, keyed by its path inside it; symbolic links are left out and flagged in $has_link. Null when unreadable. */

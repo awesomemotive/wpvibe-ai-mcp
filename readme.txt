@@ -2,9 +2,9 @@
 Contributors: seedprod, smub
 Tags: mcp, claude, chatgpt, ai-assistant, mcp-server
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.25.1
+Stable tag: 1.25.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -188,6 +188,22 @@ No. You ask in plain words and your AI does the work, including writing theme co
 
 == Changelog ==
 
+= 1.25.2 =
+* Fix: Approving WPVibe's connection keeps the choices other plugins add to Application Passwords, such as Kadence Security's Read Only setting.
+* Fix: Restoring a theme backup stops before it changes anything when the theme's files belong to another account on the server, so their owner and permissions aren't lost. Use your host's deploy or rollback instead.
+* Fix: Database reads of the posts table use much less memory when checking WPForms forms, and counting rows with COUNT(*) skips that check.
+* Hardening: White label mode can't hide WPVibe while WP 2FA applies to WPVibe's Application Passwords, because you could be locked out of the page that turns it back on.
+* Hardening: Option reads hide settings named like a server key or service key, such as a Firebase server key.
+* Hardening: The approval preview of a database write hides WPForms form content and Customizer draft settings, as database reads do.
+* Hardening: Database queries hide the content of WPForms forms in another database's posts table too.
+* Hardening: An approval for plugin activate covers only the plugin file it showed.
+* Hardening: Switching themes with theme activate, or installing a theme with --activate, asks for your approval first, as activating a plugin does. A theme's code runs on every page.
+* Hardening: The approval preview of a database write gives no row count when its filter could test the content of a WPForms form, and skips statements it can't safely read.
+* Hardening: Approving WPVibe's connection runs other plugins' own checks on their Application Password settings, and removes the new password if one of those settings can't be saved.
+* Hardening: A theme restore that stops names an unusual file only by its theme folder.
+* Hardening: Groundwork for an upcoming "Ask before changing published content" setting. Nothing changes on your site yet.
+* Fix: The documentation link in the password gate advice opens the right page instead of running into the closing bracket.
+
 = 1.25.1 =
 * Security: Turning a plugin on through WPVibe now waits for your approval, whether it's installed with --activate, reinstalled with --force --activate, or activated afterwards with plugin activate. An approval for plugin activate covers only the version it showed. Thanks to 7ASecurity for the report.
 * Fix: Administrators can read Advanced Product Fields' product settings through WPVibe again. Post meta reads now accept anyone who can edit the post.
@@ -339,14 +355,6 @@ No. You ask in plain words and your AI does the work, including writing theme co
 * Security: Search and replace now escapes table and column names when it writes, and skips any table whose name is not a plain identifier.
 * Hardening: Reading wp-config constants now uses an allowlist of diagnostic settings (paths, debug, cache, memory, multisite), so a credential stored under an unusual name is never returned.
 * Hardening: WPVibe only takes back a draft theme folder it created itself. A folder that merely ends in -wpvibe-draft is left alone, including on uninstall.
-
-= 1.21.1 =
-* Security: The approval log on your site no longer keeps passwords and other secret values from the commands you approved, such as post passwords and the values in a database query. Before, only user passwords were hidden. Approved commands are now logged by their shape.
-* Feature: Your AI can read large plugin and theme files a section at a time, up to 1 MB. Before, any source file in wp-content over 64 KB was refused, even for a few lines. The whole file is still checked for secrets, and they are masked before any lines are returned.
-* Feature: Beaver Builder pages can be edited one part at a time. Your AI sends only the rows and modules it changed, so it no longer has to pass your whole layout, including form keys such as reCAPTCHA secrets, back through the chat.
-* Feature: Your AI can list a post's categories and tags (wp post term list), look up a single category or tag (wp term get), and read and change term meta (wp term meta).
-* Fix: Reading a page's HTML works on WordPress sites installed in a subfolder (for example example.com/blog). It used to fetch a "page not found" page instead and report success.
-* Fix: Beaver Builder saves refuse a module whose internal id does not match its key, which Beaver would otherwise drop or rename while reporting success.
 
 = Older versions =
 WP.org caps the changelog at 5,000 words. For the full release history back to 1.0.0, see https://wpvibe.ai/changelog/
