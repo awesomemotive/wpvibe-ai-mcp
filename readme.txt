@@ -188,6 +188,9 @@ No. You ask in plain words and your AI does the work, including writing theme co
 
 == Changelog ==
 
+= Unreleased =
+* Fix: Rendered HTML responses include the page's HTTP status so AI clients can distinguish a failed preview from a successful page load.
+
 = 1.25.2 =
 * Fix: Approving WPVibe's connection keeps the choices other plugins add to Application Passwords, such as Kadence Security's Read Only setting.
 * Fix: Restoring a theme backup stops before it changes anything when the theme's files belong to another account on the server, so their owner and permissions aren't lost. Use your host's deploy or rollback instead.

@@ -1961,8 +1961,9 @@ class WPVibe_REST {
 		$html = wp_remote_retrieve_body( $response );
 
 		return rest_ensure_response( array(
-			'html' => $html,
-			'url'  => $url,
+			'html'   => $html,
+			'url'    => $url,
+			'status' => $status,
 		) );
 	}
 
