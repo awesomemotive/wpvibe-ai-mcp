@@ -27,6 +27,11 @@ class WPVibe_Detached_Ops {
 	const MAX_RUNTIME = 1800;
 
 	private static $instance = null;
+	/**
+	 * Whether this request runs an approved command: the published-content guard holds the rest of the request to the
+	 * setting, as the X-WPVibe header holds the inline run's, deferred work included (#2232).
+	 */
+	public static $approved_run_here = false;
 
 	public static function instance() {
 		if ( null === self::$instance ) {
@@ -79,7 +84,36 @@ class WPVibe_Detached_Ops {
 		if ( 0 === strpos( $cmd, 'db query' ) ) {
 			return (bool) preg_match( '/\b(DELETE|UPDATE|DROP|TRUNCATE|ALTER|INSERT|CREATE|RENAME|REPLACE)\b/i', substr( $cmd, 8 ) );
 		}
+		// A hook run inline lasts as long as the hook: a full backup outlived the request, and its receipt never settled (#2187).
+		if ( preg_match( '/^cron\s+event\s+run\b(.*)$/s', $cmd, $m ) ) {
+			return self::cron_hooks_all_scheduled( $m[1] );
+		}
 		return false;
+	}
+
+	/**
+	 * Every hook named has a scheduled event. One that has none runs nothing, and its error
+	 * reaches the user only inline: a detached run reports just its exit code (#2187).
+	 */
+	private static function cron_hooks_all_scheduled( $args ) {
+		$hooks = array_filter( preg_split( '/\s+/', trim( (string) $args ) ), function ( $token ) {
+			return '' !== $token && '-' !== $token[0];
+		} );
+		if ( empty( $hooks ) ) {
+			return false;
+		}
+		$scheduled = array();
+		foreach ( (array) ( _get_cron_array() ?: array() ) as $events ) {
+			if ( is_array( $events ) ) {
+				$scheduled += array_fill_keys( array_keys( $events ), true );
+			}
+		}
+		foreach ( $hooks as $hook ) {
+			if ( ! isset( $scheduled[ $hook ] ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static function sign( $op_id, array $state ) {
@@ -291,7 +325,10 @@ class WPVibe_Detached_Ops {
 		try {
 			$cli = new WPVibe_CLI();
 			$cli->set_detached( true );
+			self::$approved_run_here = true;
 			$result = $cli->run_approved( (string) $state['command'], ! empty( $state['confirm_write'] ), (string) ( $state['approved_state'] ?? '' ) );
+			// Inline, the REST answer names what the setting refused; here the receipt is the only answer.
+			$result = WPVibe_Ask_Published::take_refusal( $result );
 			if ( is_wp_error( $result ) ) {
 				$data   = $result->get_error_data();
 				$status = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : 500;

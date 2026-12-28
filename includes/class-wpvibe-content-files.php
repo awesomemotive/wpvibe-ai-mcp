@@ -18,6 +18,15 @@ class WPVibe_Content_Files {
 		return new WP_Error( $code, $message, WPVibe_Error_Contract::data( 403 === $status ? 'security_gate' : 'filesystem', false, array( 'status' => $status ) ) );
 	}
 
+	/**
+	 * Why the audit log can't record, when its table was never created (#2182). The database's own answer can name the
+	 * database, its account and host, or a drop-in's file paths, and this answer leaves the site (#2233): it gives the
+	 * cause only, and the Approval Log page in wp-admin shows the full error.
+	 */
+	private static function audit_table_error() {
+		return '' === WPVibe_Audit_Log::create_error() ? '' : ' The database refused to create its table; the Approval Log page in wp-admin shows the database\'s error.';
+	}
+
 	private function resolve( $path, $directory = false ) {
 		if ( ! is_string( $path ) || strlen( $path ) > 1024 || preg_match( '/[\x00-\x1f\x7f\\\\:]/', $path ) || ( '' !== $path && '/' === $path[0] ) ) {
 			return $this->error( 'path_traversal', 'Use a relative path inside wp-content.' );
@@ -204,7 +213,7 @@ class WPVibe_Content_Files {
 			'result_summary' => sprintf( 'Read %d bytes; %s; redacted=%s', strlen( $clean ), $is_log ? 'log tail' : sprintf( 'source lines %d-%d of %d', $start, $returned_end, $total ), $redacted ? 'yes' : 'no' ),
 		) );
 		if ( ! $recorded ) {
-			return $this->error( 'audit_failed', 'The read could not be recorded in the audit log. No file content was returned.', 500 );
+			return $this->error( 'audit_failed', 'The read could not be recorded in the audit log.' . self::audit_table_error() . ' No file content was returned.', 500 );
 		}
 		$notice = null;
 		if ( $truncated && '' === $clean ) {
@@ -334,7 +343,7 @@ class WPVibe_Content_Files {
 			'params' => array( 'scope' => 'wp-content', 'directory' => $directory, 'pattern' => $pattern ),
 			'result_summary' => sprintf( 'Listed %d files; truncated=%s', count( $files ), $truncated ? 'yes' : 'no' ),
 		) ) ) {
-			return $this->error( 'audit_failed', 'The listing could not be recorded in the audit log. No listing was returned.', 500 );
+			return $this->error( 'audit_failed', 'The listing could not be recorded in the audit log.' . self::audit_table_error() . ' No listing was returned.', 500 );
 		}
 		return rest_ensure_response( array( 'scope' => 'wp-content', 'editable' => false, 'files' => $files, 'total_files' => count( $files ), 'truncated' => $truncated ) );
 	}

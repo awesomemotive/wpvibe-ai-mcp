@@ -83,20 +83,30 @@ class WPVibe_Approval_Bypass {
 		return self::value_on( $current ) ? $current : '';
 	}
 
-	/** Reported on every authenticated REST answer, so the Worker learns the state from the calls it already makes. */
+	/** Reported on every REST answer to an application password, so the Worker learns the state from the calls it already makes. */
 	public static function emit_header( $response ) {
-		if ( is_object( $response ) && method_exists( $response, 'header' ) && is_user_logged_in() ) {
+		if ( is_object( $response ) && method_exists( $response, 'header' ) && self::reports_approval_headers() ) {
 			$response->header( self::HEADER, self::is_on() ? '1' : '0' );
 		}
 		return $response;
 	}
 
+	/**
+	 * Whether this request may learn the approval settings (bypass, standing kinds, ask-published): only one signed in with
+	 * an application password, the credential WPVibe connects as whatever the user's role. A logged-in browser's REST call
+	 * (a subscriber's included) never learns which tasks the AI runs unasked (#2291).
+	 */
+	public static function reports_approval_headers() {
+		return is_user_logged_in() && self::is_app_password_request();
+	}
+
+	private static function is_app_password_request() {
+		return did_action( 'application_password_did_authenticate' ) || ( function_exists( 'rest_get_authenticated_app_password' ) && rest_get_authenticated_app_password() );
+	}
+
 	/** A browser login, never an application password (the AI's own credential). */
 	public static function is_cookie_session() {
-		if ( did_action( 'application_password_did_authenticate' ) ) {
-			return false;
-		}
-		if ( function_exists( 'rest_get_authenticated_app_password' ) && rest_get_authenticated_app_password() ) {
+		if ( self::is_app_password_request() ) {
 			return false;
 		}
 		$uid = function_exists( 'wp_validate_auth_cookie' ) ? wp_validate_auth_cookie( '', 'logged_in' ) : false;

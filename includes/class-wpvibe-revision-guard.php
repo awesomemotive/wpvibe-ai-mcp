@@ -29,10 +29,10 @@ class WPVibe_Revision_Guard {
 	}
 
 	/**
-	 * @param int   $post_id Post being updated.
-	 * @param array $data    Unslashed row about to be written.
+	 * @param int        $post_id Post being updated.
+	 * @param array|null $data    Unslashed row about to be written; another plugin may fire the hook with the post ID alone (#2238).
 	 */
-	public static function on_pre_post_update( $post_id, $data ) {
+	public static function on_pre_post_update( $post_id, $data = null ) {
 		if ( ! WPVibe_Auth_Diagnostics::is_wpvibe_request() ) {
 			return;
 		}

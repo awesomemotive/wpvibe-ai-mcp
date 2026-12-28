@@ -216,6 +216,15 @@ trait WPVibe_CLI_Cache {
 		if ( ! function_exists( 'is_plugin_active' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		}
+		// --auto marks WPVibe's own purge after a write; the site's owner can turn that one off in wp-admin (#2225).
+		if ( ! empty( $flags['auto'] ) && WPVibe_Cache_Autopurge_Setting::is_off() ) {
+			return $this->success_result( array(
+				'purged'         => array(),
+				'failed'         => array(),
+				'auto_purge_off' => true,
+				'message'        => __( 'Skipped: automatic cache purge is off for this site (WPVibe page in wp-admin). Run `cache purge` without --auto to purge now.', 'vibe-ai' ),
+			) );
+		}
 		$targets = $this->cache_purge_targets();
 
 		// --url must be --url=<url>[,...]. Bare --url (boolean true) or empty

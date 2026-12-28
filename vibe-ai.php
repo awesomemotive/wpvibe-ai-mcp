@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Vibe AI – MCP Server for WordPress, works with Claude, ChatGPT & other AI MCP agents
  * Description: Connect any AI assistant to your WordPress site. Manage content, edit themes, and automate site tasks with Claude, ChatGPT, Cursor & more via MCP.
- * Version: 1.25.2
+ * Version: 1.26.0
  * Author: SeedProd
  * Author URI: https://wpvibe.ai
  * License: GPL-2.0-or-later
@@ -14,7 +14,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'WPVIBE_VERSION', '1.25.2' );
+define( 'WPVIBE_VERSION', '1.26.0' );
 define( 'WPVIBE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
@@ -49,6 +49,7 @@ require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-change-tracker.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-revision-guard.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-draft-activation-guard.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-live-reload.php';
+require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-cache-autopurge-setting.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-classic-theme.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-admin.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-dashboard-widget.php';
@@ -59,6 +60,8 @@ require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-audit-log.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-op-receipts.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-op-proof.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-approval-bypass.php';
+require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-standing-approvals.php';
+require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-rest-path.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-ask-published.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-abilities.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-connection-status.php';
@@ -184,6 +187,7 @@ function wpvibe_init() {
 	WPVibe_Ping::instance();
 	WPVibe_Preview::instance();
 	WPVibe_Live_Reload::instance();
+	WPVibe_Cache_Autopurge_Setting::instance();
 	WPVibe_Audit_Log::maybe_install();
 	WPVibe_Op_Receipts::maybe_install();
 	WPVibe_Theme_Backup::register();
@@ -191,6 +195,8 @@ function wpvibe_init() {
 	WPVibe_Builder_Login::instance();
 	WPVibe_Timing::instance();
 	WPVibe_Approval_Bypass::instance();
+	WPVibe_Standing_Approvals::instance();
+	WPVibe_Rest_Path::instance();
 	WPVibe_Ask_Published::instance();
 	WPVibe_Abilities::instance();
 	WPVibe_Output_Guard::instance();

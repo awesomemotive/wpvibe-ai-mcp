@@ -4,7 +4,7 @@ Tags: mcp, claude, chatgpt, ai-assistant, mcp-server
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.25.2
+Stable tag: 1.26.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -188,6 +188,27 @@ No. You ask in plain words and your AI does the work, including writing theme co
 
 == Changelog ==
 
+= 1.26.0 =
+* Feature: The "Ask before changing published content" setting on the WPVibe page in wp-admin. While it's on, WPVibe can't change a published post, page or product (its content, title, status, date, slug, parent, order, author, custom fields, moving it to the trash or deleting it): it stops and says the setting is on. That covers custom fields that Meta Box, JetEngine or Pods keep in their own tables, SeedProd page saves, deleting a published post's featured image or its revisions, deleting a user who wrote published posts, and long-running commands WPVibe hands off to run in the background. A database query that writes to the posts tables or a code snippet table, search and replace, and code snippets ask for your approval each time, even with "Dangerously bypass approvals" on. Not covered yet, as the setting says: categories, tags and other terms; synced patterns, templates and menus; page builder library items; the media library; sticky posts; and activating a plugin or switching the theme. Changes other plugins make on their own, such as WooCommerce stock after an order, go through as before. Drafts and new posts are not affected. It's off until a site administrator turns it on.
+* Feature: "Always allowed" on the WPVibe page in wp-admin. A site administrator ticks kinds of task, such as permanently deleting posts or running scheduled events, and WPVibe runs those with no approval prompt; everything else still asks. Kinds that run new code, send refunds or change user accounts carry a warning. Nothing is ticked by default, every run is in the Activity Log, only that form can change the list, and on a multisite network only a super admin can add to it. While white label mode hides the WPVibe page, a notice in wp-admin names what's ticked and has a button to turn it off.
+* Feature: A button on the WPVibe page in wp-admin turns off the automatic cache purge after your AI changes something. A cache purge you or your AI ask for still runs, and publishing or restoring a theme, and turning off or deleting a code snippet, still clear caches.
+* Feature: Adding `define( 'WPVIBE_REST_PATH_WP_JSON', true );` to wp-config.php makes WPVibe's calls to your site use /wp-json/wpvibe/v1/ instead of ?rest_route=, so a firewall rule can allow just that path. It needs pretty permalinks.
+* Feature: Your AI can permanently delete chosen revisions of a post with post delete --force, after your approval, when your account can edit and delete that post. While "Ask before changing published content" is on, a published post's revisions are kept.
+* Fix: Editing an Elementor layout through WPVibe checks whether someone else has the page open, keeps a revision of the published page first, and moves the page's modified date, so Elementor's editor doesn't open an older autosave over the new layout.
+* Fix: Editing a synced pattern, a template or a navigation menu no longer reloads your open tabs to a page that doesn't exist.
+* Fix: Running a scheduled event that takes a long time, such as a full backup, now reports its result. A hook with no scheduled event is reported as failed.
+* Fix: Publishing a draft theme that was the active theme keeps its Customizer settings, such as the logo and Additional CSS, when the original theme's folder is gone or has no settings of its own.
+* Fix: Editing content keeps the spaces and tabs at the ends of lines, so putting back earlier text restores it exactly.
+* Fix: A PDF added to the media library from a URL keeps one .pdf at the end of its name.
+* Fix: The draft preview banner wraps on a phone and no longer covers the end of the page.
+* Fix: Reading a page on a site that runs Breakdance 1.x now says to update Breakdance, instead of saying it isn't a Breakdance page.
+* Fix: Another plugin that fires WordPress's pre_post_update hook with only the post ID no longer causes a fatal error when it saves a post.
+* Fix: The connection check on the WPVibe page no longer reports missing REST routes because a page cache answered it with an old copy.
+* Fix: Commands that change a post's custom fields or terms refuse a post ID that isn't all digits, such as 12abc, instead of changing post 12.
+* Fix: When the Approval Log table can't be created, the Approval Log page shows the database's own error, so you or your host can fix the cause.
+* Hardening: A database query with a non-ASCII character right before a backslash or backtick can't hide the users, user meta or options table from the approval checks, since some database character sets read the two as one character. A write like that asks for your approval each time, and one that names a protected table is refused with a note on how to rewrite it.
+* Hardening: Whether approvals are bypassed on your site is reported only to connections that use an Application Password, not to every logged-in user.
+
 = 1.25.2 =
 * Fix: Approving WPVibe's connection keeps the choices other plugins add to Application Passwords, such as Kadence Security's Read Only setting.
 * Fix: Restoring a theme backup stops before it changes anything when the theme's files belong to another account on the server, so their owner and permissions aren't lost. Use your host's deploy or rollback instead.
@@ -318,43 +339,6 @@ No. You ask in plain words and your AI does the work, including writing theme co
 * Fix: When WPVibe's draft theme record holds a value no draft action accepts, such as "none", every draft action used to fail. Deleting the draft now clears that record, and only when nothing exists at that path, so no files are deleted.
 * Security: Theme delete and update, and their approval preview, now refuse a theme name that is a path (a slash, a backslash, "." or ".."). Until now an approved theme delete given such a path could remove a folder outside your themes folder.
 * Hardening: A search-replace that runs without an approval showing that exact change, such as a fleet run, now leaves out tables that hold code or keys (Code Snippets, Header Footer Code Manager, Wow Coder, WPVibe's own records and WooCommerce API keys), and never changes a post's type or a term's taxonomy. A search-replace you approved still covers them.
-
-= 1.21.7 =
-* Fix: When your AI tries to delete the folder of a WPVibe draft theme, it is now refused and pointed to discarding the draft instead, so WPVibe is never left pointing at a draft that no longer exists. A publish that moved the draft live but could not restore its theme name no longer leaves that stale draft record behind either.
-* Fix: With "Allow for WPVibe" on, the WPVibe page now explains that while a security plugin turns Application Passwords off, only a password WPVibe created gets through. If your account has none yet, it says so and how to connect.
-* Fix: On sites where another plugin turns on strict database error reporting, a database query from your AI with a mistake in it now returns the SQL error instead of WordPress's critical error page, and no longer leaves a read-only transaction or time limit open.
-
-= 1.21.6 =
-* Fix: wp-admin no longer offers Activate or Live Preview on a WPVibe draft theme, which locked every draft change once active. A switch to a draft from anywhere else puts the site straight back on its theme and says how to preview or publish the draft instead.
-* Fix: Asking your AI to search or edit a post that does not exist now says the post does not exist, instead of reporting a missing permission and asking you to reconnect.
-* Fix: When Approve is refused because the request is not a plain browser login, the message now names the cause (an Application Password, a server password such as HTTP Basic Auth, or an extra header) and how to get past it.
-* Fix: On white-labelled sites with "Dangerously bypass approvals" on, the warning banner now turns it off in place. Your AI can turn the setting off for you too, but never on.
-* Fix: When your AI cannot make a draft copy of your theme, it now says why and what to do: a theme the host links in from elsewhere (as on WordPress.com), a link inside the theme, a themes folder WordPress cannot write to, or a draft record the database did not keep. It used to say only that the existing draft was preserved.
-* Fix: Connecting a site now tells WPVibe which way WordPress created the connection's password, to help trace connections that fail.
-* Hardening: Before WPVibe first changes a post's title or content, WordPress keeps a revision of the original, so the first AI edit can be undone. When revisions are off for that post, your AI is told the change cannot be undone.
-
-= 1.21.5 =
-* Fix: Approve now connects on sites whose REST API address answers "not found". It retries through the ?rest_route= address, which those sites still answer, and the help notice names the address it tried.
-* Fix: The connection check no longer fails on sites running LiteSpeed Cache, which could serve an earlier check's answer. WPVibe now tells LiteSpeed Cache not to cache it.
-* Hardening: A search-replace that runs without an approval showing that exact change, such as a fleet run, now leaves WPCode and Elementor code snippets unchanged and says so. A search-replace you approved still changes them.
-
-= 1.21.4 =
-* Fix: SeedProd pages your AI saves compile again on sites where other plugins run background tasks, such as Action Scheduler, while the page is saved. The builder sign-in now refuses those requests instead of signing itself out, so the save goes through.
-* Fix: WPVibe's update notices show in wp-admin even when WPVibe is hidden from admins.
-* Hardening: The draft theme preview loads Tailwind from the plugin instead of a CDN.
-* Security: The readme now explains that requests to your site may pass through WPVibe's relay servers, and how to report a security issue (security@wpvibe.ai).
-
-= 1.21.3 =
-* Feature: WPVibe now finds and runs abilities that a plugin offers to AI agents only (marked for MCP but hidden from the REST API), such as those in Fluent Forms, Meta Box, Premium Addons for Elementor and PixelYourSite. Each ability's own permission check still decides who can run it.
-* Fix: Publishing a draft theme no longer rolls back when a maintenance or coming-soon page is on (SeedProd, LightStart, CMP or Maintenance). The publish is kept, and WPVibe tells you to view the site logged in before you turn maintenance off. A real error page still rolls back as before.
-* Security: The SeedProd builder sign-in now also limits Super Admins on multisite, accepts only the exact fields the builder sends on each call, refuses file uploads, and views the front end signed out.
-
-= 1.21.2 =
-* Security: The one-time sign-in WPVibe uses to save a SeedProd page in the builder now only reaches that page's builder. It can no longer open other admin screens, upload plugins or themes, add users or change settings, it ends after 10 minutes instead of 2 days, and any request outside the builder signs it out.
-* Security: On multisite, a site administrator who is not a Super Admin now only reads their own site: database reads, user lookups and network transients stay on that site, and search and replace skips network and other sites' tables.
-* Security: Search and replace now escapes table and column names when it writes, and skips any table whose name is not a plain identifier.
-* Hardening: Reading wp-config constants now uses an allowlist of diagnostic settings (paths, debug, cache, memory, multisite), so a credential stored under an unusual name is never returned.
-* Hardening: WPVibe only takes back a draft theme folder it created itself. A folder that merely ends in -wpvibe-draft is left alone, including on uninstall.
 
 = Older versions =
 WP.org caps the changelog at 5,000 words. For the full release history back to 1.0.0, see https://wpvibe.ai/changelog/

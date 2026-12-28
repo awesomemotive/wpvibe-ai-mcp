@@ -69,3 +69,31 @@
 body.wpvibe-preview-active {
 	padding-bottom: 50px !important;
 }
+/* Phones (#2237): the badge and buttons share the first row and the sentence gets its own below. preview-banner.js sets the
+   page's bottom padding to the banner's height once the banner is on the page; the padding here holds until then. */
+@media (max-width: 600px) {
+	#wpvibe-preview-banner {
+		flex-wrap: wrap;
+		padding: 8px 10px;
+		gap: 6px;
+	}
+	#wpvibe-preview-banner .wpvibe-badge {
+		flex: 1;
+		gap: 6px;
+		font-size: 12px;
+		white-space: nowrap;
+	}
+	#wpvibe-preview-banner .wpvibe-btn {
+		padding: 6px 8px;
+		white-space: nowrap;
+	}
+	#wpvibe-preview-banner .wpvibe-info {
+		order: 1;
+		flex: 1 0 100%;
+		font-size: 12px;
+		line-height: 1.4;
+	}
+	body.wpvibe-preview-active {
+		padding-bottom: 120px !important;
+	}
+}

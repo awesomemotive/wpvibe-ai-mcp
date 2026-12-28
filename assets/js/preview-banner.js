@@ -23,6 +23,21 @@
 
 	document.body.classList.add( 'wpvibe-preview-active' );
 
+	// The page keeps room below for the banner, however many rows it wraps to (#2237). The banner prints after this
+	// script (wp_footer 9999), so this waits for it, unless a speed plugin ran the script after the page loaded.
+	function keepRoomForBanner() {
+		var banner = document.getElementById( 'wpvibe-preview-banner' );
+		if ( banner && banner.offsetHeight ) {
+			document.body.style.setProperty( 'padding-bottom', banner.offsetHeight + 'px', 'important' );
+		}
+	}
+	document.addEventListener( 'DOMContentLoaded', keepRoomForBanner );
+	window.addEventListener( 'load', keepRoomForBanner );
+	window.addEventListener( 'resize', keepRoomForBanner );
+	if ( 'loading' !== document.readyState ) {
+		keepRoomForBanner();
+	}
+
 	function addTokenToUrl( href ) {
 		if ( ! href || href.startsWith( '#' ) || href.startsWith( 'mailto:' ) || href.startsWith( 'tel:' ) || href.startsWith( 'javascript:' ) ) {
 			return href;

@@ -24,6 +24,8 @@ class WPVibe_Audit_Log {
 	// 1.1: re-checks once on sites that recorded 1.0 without the table being there (#1624).
 	const SCHEMA_VERSION = '1.1';
 	const OPTION_VERSION = 'wpvibe_audit_log_schema';
+	/** What the database answered when it last refused to create the table (#2182); gone once the table exists. */
+	const OPTION_CREATE_ERROR = 'wpvibe_audit_log_create_error';
 
 	private static $instance = null;
 
@@ -77,12 +79,17 @@ class WPVibe_Audit_Log {
 		// Recorded as installed only once the table exists, and silent with WP_DEBUG on (WordPress.org review 11-17, #1624).
 		$suppress = $wpdb->suppress_errors( true );
 		dbDelta( $sql );
+		// The CREATE is dbDelta's last query; read its error before table_exists() runs another and clears it.
+		$error  = (string) $wpdb->last_error;
 		$exists = self::table_exists();
 		$wpdb->suppress_errors( $suppress );
 		if ( ! $exists ) {
+			// Kept for the Approval Log page and the reads refused without an audit row (#2182), so the cause is known.
+			update_option( self::OPTION_CREATE_ERROR, '' !== $error ? mb_substr( $error, 0, 300 ) : 'The database reported no error, but the table is not there.', false );
 			set_transient( self::OPTION_VERSION . '_retry', 1, HOUR_IN_SECONDS );
 			return;
 		}
+		delete_option( self::OPTION_CREATE_ERROR );
 		update_option( self::OPTION_VERSION, self::SCHEMA_VERSION );
 	}
 
@@ -93,6 +100,11 @@ class WPVibe_Audit_Log {
 	 */
 	public static function ready() {
 		return get_option( self::OPTION_VERSION ) === self::SCHEMA_VERSION;
+	}
+
+	/** What the database answered when it refused the table, while the table isn't ready; '' otherwise. */
+	public static function create_error() {
+		return self::ready() ? '' : (string) get_option( self::OPTION_CREATE_ERROR, '' );
 	}
 
 	/** Case-insensitive: a server with lower_case_table_names lists a mixed-case prefix in lower case. */
@@ -142,13 +154,19 @@ class WPVibe_Audit_Log {
 	 *
 	 * @param array $args operation, command, params, dry_run, result_summary
 	 */
+	/** The Worker's own Activity Log mark for the same run (src/routes/approve.ts). */
+	private static function no_approval_mark() {
+		$kind = class_exists( 'WPVibe_Standing_Approvals' ) ? WPVibe_Standing_Approvals::$request_kind : '';
+		return '' !== $kind ? ' [no approval: always allowed (' . $kind . ')]' : ' [no approval: bypass on]';
+	}
+
 	public static function log_execution( $args ) {
 		$table    = self::table_name();
 		$bypassed = class_exists( 'WPVibe_Approval_Bypass' ) && WPVibe_Approval_Bypass::$request_bypassed;
 		$row      = array(
 			'user_id'        => get_current_user_id(),
 			'operation'      => substr( (string) ( $args['operation'] ?? 'unknown' ), 0, 64 ),
-			'command'        => (string) ( $args['command'] ?? '' ) . ( $bypassed ? ' [no approval: bypass on]' : '' ),
+			'command'        => (string) ( $args['command'] ?? '' ) . ( $bypassed ? self::no_approval_mark() : '' ),
 			'params_json'    => isset( $args['params'] ) ? wp_json_encode( $args['params'] ) : null,
 			'dry_run_json'   => isset( $args['dry_run'] ) ? wp_json_encode( $args['dry_run'] ) : null,
 			// Cut by character, not byte: a cut inside a multibyte character is invalid UTF-8, which wpdb refuses to insert,

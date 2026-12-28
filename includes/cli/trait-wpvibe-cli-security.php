@@ -572,6 +572,13 @@ trait WPVibe_CLI_Security {
 		if ( $force_delete ) {
 			$target = $positional[0] ?? '?';
 			$noun   = $meta['bulk']['label'];
+			/* translators: %s: entity noun */
+			$note     = sprintf( __( 'Without --force, the %s would move to trash and be restorable. With --force, it is permanently deleted.', 'vibe-ai' ), $noun );
+			$revision = 'post' === $noun ? get_post( (int) $target ) : null;
+			if ( $revision && 'revision' === $revision->post_type ) {
+				/* translators: %d: post ID */
+				$note = sprintf( __( 'This is a revision of post #%d. A revision has no trash, so it is permanently deleted; the post itself is not changed.', 'vibe-ai' ), (int) $revision->post_parent );
+			}
 			return array(
 				'operation' => $noun . '_delete_force:' . $target,
 				/* translators: %s: entity noun */
@@ -580,8 +587,7 @@ trait WPVibe_CLI_Security {
 					'command'   => 'wp ' . $command_key . ' --force',
 					'target_id' => $target,
 					'target'    => $this->describe_target( $noun, $target ),
-					/* translators: %s: entity noun */
-					'note'      => sprintf( __( 'Without --force, the %s would move to trash and be restorable. With --force, it is permanently deleted.', 'vibe-ai' ), $noun ),
+					'note'      => $note,
 				),
 			);
 		}

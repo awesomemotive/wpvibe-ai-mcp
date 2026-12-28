@@ -658,6 +658,18 @@ class WPVibe_Draft_Theme {
 	 * the live theme over itself and prune the real previous version (#1629 review). Kept while the live theme may be
 	 * damaged.
 	 */
+	/** A rolled-back publish puts back the source's theme mods it replaced (#2200). */
+	private static function put_back_theme_mods( $source_slug, $carried, $before ) {
+		if ( ! $carried ) {
+			return;
+		}
+		if ( false === $before ) {
+			delete_option( 'theme_mods_' . $source_slug );
+		} else {
+			update_option( 'theme_mods_' . $source_slug, $before );
+		}
+	}
+
 	private function rollback_publish( $live_dir, $backup_dir, $draft_dir, $swapped_by_rename, $source_slug, $had_live = true, $previous_active = '', $archived = '' ) {
 		// From here the previous theme goes back live: a rollback that stops or fails part way is finished that way, with the
 		// published tree moved back into the draft slot, never kept as a finished publish (#1691 review).
@@ -1049,6 +1061,16 @@ class WPVibe_Draft_Theme {
 		// Invalidate theme header cache so wp-admin shows the restored name immediately.
 		wp_clean_themes_cache();
 
+		// A draft that was the active theme holds the site's Customizer settings (logo, Additional CSS) in its own theme mods
+		// (#2200). A source that had no folder before this publish takes them, over any it kept from before its folder went;
+		// a live theme's own are never replaced. Core then maps menu locations on the switch, as for any theme switch.
+		$source_mods_before = get_option( 'theme_mods_' . $source_slug );
+		$draft_mods         = get_option( 'theme_mods_' . $draft_slug );
+		$mods_carried       = is_array( $draft_mods ) && ( false === $source_mods_before || ! $had_live );
+		if ( $mods_carried ) {
+			update_option( 'theme_mods_' . $source_slug, $draft_mods );
+		}
+
 		// Ensure the original theme is active.
 		switch_theme( $source_slug );
 
@@ -1058,6 +1080,7 @@ class WPVibe_Draft_Theme {
 			$settled = $this->settle_saved_customizations( $source_slug, $draft_slug, $clashing, $saved );
 		} catch ( \Throwable $e ) {
 			$unmoved = $this->unsettle();
+			self::put_back_theme_mods( $source_slug, $mods_carried, $source_mods_before );
 			$rolled  = $this->rollback_publish( $live_dir, $backup_dir, $draft_dir, $swapped_by_rename, $source_slug, $had_live, $previous_active, $archived );
 			return new WP_Error(
 				'publish_rolled_back',
@@ -1086,6 +1109,7 @@ class WPVibe_Draft_Theme {
 		$health      = WPVibe_PHP_Guard::render_health_check( $health_note );
 		if ( is_wp_error( $health ) ) {
 			$unmoved = $this->unsettle();
+			self::put_back_theme_mods( $source_slug, $mods_carried, $source_mods_before );
 			$rolled  = $this->rollback_publish( $live_dir, $backup_dir, $draft_dir, $swapped_by_rename, $source_slug, $had_live, $previous_active, $archived );
 			if ( $unmoved ) {
 				/* translators: %s: post IDs */

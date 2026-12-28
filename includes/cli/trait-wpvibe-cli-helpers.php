@@ -66,6 +66,19 @@ trait WPVibe_CLI_Helpers {
 
 
 	/**
+	 * A post ID a write takes, refused unless it is all digits: (int) reads `12abc` and `1.2e1` as post 12, while the
+	 * published-content guard reads the command's numbers as written, so the two would name different posts (#2309).
+	 */
+	private function post_id_refusal( $raw ) {
+		if ( ctype_digit( (string) $raw ) ) {
+			return null;
+		}
+		/* translators: %s: the post ID as given */
+		return $this->error_result( sprintf( __( 'Post ID must be all digits, got \'%s\'. Nothing was changed.', 'vibe-ai' ), $raw ) );
+	}
+
+
+	/**
 	 * Positive integer IDs from positional args, deduped, order-preserved.
 	 * Not wp_parse_id_list(): its absint() turns "-5"/garbage into
 	 * real-looking IDs, and these feed post delete — invalid tokens must

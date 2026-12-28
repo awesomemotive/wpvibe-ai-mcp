@@ -468,6 +468,16 @@ class WPVibe_Breakdance {
 		$tree_json = \Breakdance\Data\get_meta( $id, $this->meta_prefix() . 'data', 'tree_json_string' );
 		$tree      = is_string( $tree_json ) && '' !== $tree_json ? json_decode( $tree_json, true ) : null;
 		if ( ! is_array( $tree ) ) {
+			// Read against Breakdance 2.8.1; a 1.x site's pages all read as no tree (#2278), so say what to do instead.
+			$version = $this->breakdance_version();
+			if ( '' !== $version && version_compare( $version, '2.0', '<' ) ) {
+				return new WP_Error( 'breakdance_outdated', sprintf(
+					/* translators: 1: post ID, 2: Breakdance version */
+					__( 'Post #%1$d has no Breakdance layout WPVibe can read: this site runs Breakdance %2$s, which is older than the Breakdance versions WPVibe supports. Update Breakdance to its current version, then read the page again.', 'vibe-ai' ),
+					$id,
+					$version
+				), WPVibe_Error_Contract::data( 'not_supported', false, array( 'status' => 404 ) ) );
+			}
 			return new WP_Error( 'breakdance_no_tree', sprintf(
 				/* translators: %d: post ID */
 				__( 'Post #%d has no Breakdance layout (not a Breakdance page, or a blank one). Build it with POST /wpvibe/v1/breakdance/save-page.', 'vibe-ai' ),
@@ -588,6 +598,22 @@ class WPVibe_Breakdance {
 			}
 		}
 		return '_breakdance_';
+	}
+
+	/** The active Breakdance's Version header, or '' when there is none to read. */
+	private function breakdance_version() {
+		$active = (array) get_option( 'active_plugins', array() );
+		if ( is_multisite() ) {
+			$active = array_merge( $active, array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) );
+		}
+		foreach ( $active as $plugin ) {
+			$file = is_string( $plugin ) && 0 === strpos( $plugin, 'breakdance/' ) ? WP_PLUGIN_DIR . '/' . $plugin : '';
+			if ( '' !== $file && is_readable( $file ) ) {
+				$headers = get_file_data( $file, array( 'Version' => 'Version' ) );
+				return is_string( $headers['Version'] ?? null ) ? trim( $headers['Version'] ) : '';
+			}
+		}
+		return '';
 	}
 
 	private function builder_edit_url( $id ) {

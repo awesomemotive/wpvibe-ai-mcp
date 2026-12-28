@@ -106,12 +106,16 @@ class WPVibe_REST {
 	 * @param string $filename       Candidate filename (already sanitized).
 	 * @param string $detected_mime  Real mime of the file (wp_get_image_mime/fileinfo).
 	 * @param bool   $allow_svg      Whether the current user may upload SVG.
-	 * @return string Filename guaranteed to end in a real image extension.
+	 * @return string Filename guaranteed to end in a real image extension, or .pdf for a PDF.
 	 */
 	public static function ensure_image_extension( $filename, $detected_mime, $allow_svg ) {
 		$known = array( 'jpg', 'jpeg', 'png', 'gif', 'webp' );
 		if ( $allow_svg ) {
 			$known[] = 'svg';
+		}
+		// A PDF from a URL keeps its own .pdf, not daily-guide.pdf.pdf (#2240); only bytes that really are a PDF.
+		if ( 'application/pdf' === $detected_mime ) {
+			$known[] = 'pdf';
 		}
 		// Trust the parsed extension only if it is already a real image extension;
 		// a dotted title ("…14.45.58@2x") yields a bogus "58@2x" that pathinfo()
@@ -1474,6 +1478,8 @@ class WPVibe_REST {
 			'php_version'  => phpversion(),
 			'wpvibe_plugin_version' => defined( 'WPVIBE_VERSION' ) ? WPVIBE_VERSION : '',
 			'features'     => self::feature_flags(),
+			// The REST path form this site asked WPVibe to use: wp-json or rest_route (#2286).
+			'rest_path'    => WPVibe_Rest_Path::form(),
 			'active_theme' => array(
 				'name'              => $theme->get( 'Name' ),
 				'stylesheet'        => get_stylesheet(),
@@ -1812,7 +1818,12 @@ class WPVibe_REST {
 		$command       = $request->get_param( 'command' );
 		$confirm_write = (bool) $request->get_param( 'confirm_write' );
 
-		if ( $request->get_param( 'detach' ) && WPVibe_Detached_Ops::is_detachable( $command ) ) {
+		// A bypass claim is judged in run_approved, in this request: the detached run carries no claim. While published content
+		// asks, a bypassed command runs here, so a search-replace or posts-table write is refused rather than run later (#2162).
+		$judge_here = class_exists( 'WPVibe_Approval_Bypass' ) && WPVibe_Approval_Bypass::$request_bypassed && class_exists( 'WPVibe_Ask_Published' ) && WPVibe_Ask_Published::is_on();
+		// A standing claim too: run_approved holds it to the claimed kind, and only in this request (#2203).
+		$judge_here = $judge_here || ( class_exists( 'WPVibe_Standing_Approvals' ) && '' !== WPVibe_Standing_Approvals::$request_kind );
+		if ( $request->get_param( 'detach' ) && ! $judge_here && WPVibe_Detached_Ops::is_detachable( $command ) ) {
 			$op_id = WPVibe_Op_Receipts::sanitize_op_id( (string) $request->get_header( 'x_wpvibe_op_id' ) );
 			if ( '' === $op_id ) {
 				return new WP_Error( 'wpvibe_detach_needs_op_id', __( 'Detached execution needs an operation id header; the receipt is the only channel for its result.', 'vibe-ai' ), array( 'status' => 400 ) );
@@ -2584,10 +2595,15 @@ class WPVibe_REST {
 				if ( 'trash' === $post_status ) {
 					$admin_url = admin_url( 'edit.php?post_status=trash&post_type=' . rawurlencode( $matched_pt->name ) );
 					$label     = 'View Trash';
-				} elseif ( 'publish' === $post_status ) {
+				} elseif ( 'publish' === $post_status && is_post_type_viewable( $matched_pt ) ) {
 					$url       = get_permalink( $post_id );
 					$admin_url = $url; // Published — view makes sense in admin too
 					$label     = 'View ' . $singular;
+				} elseif ( 'publish' === $post_status ) {
+					// A synced pattern, a navigation menu or another type with no public address 404s at its permalink: no URL
+					// reloads open tabs in place, and the admin link goes to its edit screen (#2180).
+					$admin_url = $edit_link;
+					$label     = 'Edit ' . $singular;
 				} else {
 					$url       = get_preview_post_link( $post_id );
 					$admin_url = $edit_link;

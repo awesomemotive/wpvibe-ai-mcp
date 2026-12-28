@@ -205,7 +205,8 @@ class WPVibe_Connection_Check {
 		// It carries no credentials, so a one-time token shows the note it writes is this check's own (#1681).
 		$token = bin2hex( random_bytes( 16 ) );
 		set_transient( self::PROBE, $token, 30 );
-		$response = wp_remote_get( rest_url(), array( 'timeout' => 8, 'sslverify' => apply_filters( 'https_local_ssl_verify', false ), 'headers' => array( 'X-WPVibe-Loopback-Probe' => $token, 'X-WPVibe' => '1' ) ) );
+		// A page cache that stores REST answers (LiteSpeed Cache does by default) can hold an index from before WPVibe was active; a URL of its own every run is never in it (#2306).
+		$response = wp_remote_get( add_query_arg( 'wpvibe_cb', bin2hex( random_bytes( 8 ) ), rest_url() ), array( 'timeout' => 8, 'sslverify' => apply_filters( 'https_local_ssl_verify', false ), 'headers' => array( 'X-WPVibe-Loopback-Probe' => $token, 'X-WPVibe' => '1' ) ) );
 		delete_transient( self::PROBE );
 		if ( is_wp_error( $response ) ) {
 			return array( 'status' => 'unknown', 'summary' => __( 'This site could not make a request to its own REST API, so a password gate could not be tested here.', 'vibe-ai' ), 'next' => '' );

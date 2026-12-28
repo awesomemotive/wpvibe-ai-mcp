@@ -1373,6 +1373,67 @@ trait WPVibe_CLI_Db {
 	}
 
 	/**
+	 * While "Ask before changing published content" is on, SQL that writes the posts tables and search-replace reach
+	 * published content past every hook the setting has, so a "Dangerously bypass approvals" claim never runs them: the
+	 * same answer as a site with bypass off, so the Worker asks a human (#2162). A person's approval still runs them.
+	 * So does SQL into a code table (session_code_table): snippet code runs on every published page's next request,
+	 * the door #2231 closed on the snippet route.
+	 */
+	private function published_content_bypass_refusal( $command_key, $args, $key_length ) {
+		if ( ! class_exists( 'WPVibe_Approval_Bypass' ) || ! WPVibe_Approval_Bypass::$request_bypassed || ! class_exists( 'WPVibe_Ask_Published' ) || ! WPVibe_Ask_Published::is_on() ) {
+			return null;
+		}
+		if ( 'db query' === $command_key ) {
+			list( $positional ) = $this->split_tokens( $args, $key_length );
+			$sql = $this->db_query_statement( $positional );
+			if ( ! $this->sql_writes_code_table( $sql ) && ! $this->sql_writes_posts_tables( $sql ) ) {
+				return null;
+			}
+		} elseif ( 'search-replace' !== $command_key ) {
+			return null;
+		}
+		return new WP_Error( 'wpvibe_bypass_off', __( 'Not run: while "Ask before changing published content" is on, SQL writes to the posts tables or a code snippet table, and search-replace, always need an approval, even with "Dangerously bypass approvals" on. Nothing was changed.', 'vibe-ai' ), array( 'status' => 403 ) );
+	}
+
+	/** Whether a statement's write target names a code table (session_code_table), in any case or quoting. */
+	private function sql_writes_code_table( $sql ) {
+		global $wpdb;
+		// Case-sensitive, as execution substitutes it: {PREFIX} stays a literal table name.
+		$sql = str_replace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
+		foreach ( array( true, false ) as $backslash ) {
+			foreach ( $this->sql_write_target_zone( $this->sql_identifier_tokens( $sql, $backslash ) ) as $token ) {
+				if ( 'p' !== $token[0] && self::session_code_table( $token[1] ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a statement's write target names wp_posts or wp_postmeta, in any case or quoting, or the scan can't be sure:
+	 * under the multibyte doubt (#2111), or on a database whose triggers, views or routines could carry a write elsewhere
+	 * into them (the same doubt site_allows_session_sql has).
+	 */
+	private function sql_writes_posts_tables( $sql ) {
+		global $wpdb;
+		if ( $this->sql_multibyte_quote_doubt( $sql ) ) {
+			return true;
+		}
+		// Case-sensitive, as execution substitutes it: {PREFIX} stays a literal table name.
+		$sql   = str_replace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
+		$posts = array( strtolower( (string) $wpdb->posts ), strtolower( (string) $wpdb->postmeta ) );
+		foreach ( array( true, false ) as $backslash ) {
+			foreach ( $this->sql_write_target_zone( $this->sql_identifier_tokens( $sql, $backslash ) ) as $token ) {
+				if ( 'p' !== $token[0] && in_array( strtolower( $token[1] ), $posts, true ) ) {
+					return true;
+				}
+			}
+		}
+		return ! $this->site_allows_session_sql();
+	}
+
+	/**
 	 * Row writes (UPDATE, INSERT, DELETE, REPLACE) a session approval may
 	 * cover. Never: schema changes and every other statement; a write whose
 	 * target names a code table (Code Snippets, HFCM, Wow Coder), a WPVibe
@@ -1380,20 +1441,24 @@ trait WPVibe_CLI_Db {
 	 * write on multisite (other sites' tables are outside the code-storage
 	 * check); or any write on a database with triggers, views or stored
 	 * routines (their effects are invisible to the table scan), or whose post
-	 * and term tables cannot roll back (db_query_session_write needs that).
+	 * and term tables cannot roll back (db_query_session_write needs that);
+	 * nor a write to the posts tables while published content asks (#2149).
 	 */
 	private function sql_session_rememberable( $sql, $keyword ) {
-		if ( ! in_array( $keyword, array( 'UPDATE', 'INSERT', 'DELETE', 'REPLACE' ), true ) || is_multisite() ) {
+		// Under the multibyte doubt the scan below can't see every table (#2111): a human sees each one.
+		if ( ! in_array( $keyword, array( 'UPDATE', 'INSERT', 'DELETE', 'REPLACE' ), true ) || is_multisite() || $this->sql_multibyte_quote_doubt( $sql ) ) {
 			return false;
 		}
 		global $wpdb;
 		// Case-sensitive, as execution substitutes it: {PREFIX} stays a literal table name.
 		$sql        = str_replace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
 		$qualifiers = array();
+		// While "Ask before changing published content" is on, a write to the posts tables asks each time: no hook sees raw SQL (#2149).
+		$asks_posts = class_exists( 'WPVibe_Ask_Published' ) && WPVibe_Ask_Published::is_on() ? array( strtolower( (string) $wpdb->posts ), strtolower( (string) $wpdb->postmeta ) ) : array();
 		foreach ( array( true, false ) as $backslash ) {
 			$tokens = $this->sql_identifier_tokens( $sql, $backslash );
 			foreach ( $this->sql_write_target_zone( $tokens ) as $token ) {
-				if ( 'p' !== $token[0] && self::session_code_table( $token[1] ) ) {
+				if ( 'p' !== $token[0] && ( self::session_code_table( $token[1] ) || in_array( strtolower( $token[1] ), $asks_posts, true ) ) ) {
 					return false;
 				}
 			}
@@ -1731,6 +1796,10 @@ trait WPVibe_CLI_Db {
 		if ( empty( $tables ) ) {
 			return null;
 		}
+		// Only the multibyte doubt named it (#2111): the statement may only read that table, so name the cause, not a tool.
+		if ( ! $this->sql_protected_tables_named( $sql, false ) ) {
+			return $this->error_result( __( "Refused: a non-ASCII character sits right before a backslash or backtick, and some database character sets read the two as one character, so WPVibe can't tell which tables this statement writes, and it names a protected table (users, user meta or options). Rewrite it so no backslash or backtick follows a non-ASCII character: write a quote inside a string as two single quotes ('') instead of \\', and keep non-ASCII characters out of backticked names.", 'vibe-ai' ) );
+		}
 		if ( in_array( 'options', $tables, true ) ) {
 			// Builder design-system options have their own diff-previewing path.
 			$normalized = $this->normalize_sql_for_gate( $sql );
@@ -1758,12 +1827,20 @@ trait WPVibe_CLI_Db {
 	 * server running NO_BACKSLASH_ESCAPES cannot turn a "literal" into live
 	 * identifiers; a double-quoted literal counts as a name (ANSI_QUOTES).
 	 */
-	private function sql_protected_tables_named( $sql ) {
+	private function sql_protected_tables_named( $sql, $with_doubt = true ) {
 		global $wpdb;
 		$sql   = str_ireplace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
 		$found = array();
+		$zones = array();
 		foreach ( array( true, false ) as $backslash ) {
-			foreach ( $this->sql_write_target_zone( $this->sql_identifier_tokens( $sql, $backslash ) ) as $token ) {
+			$zones[] = $this->sql_write_target_zone( $this->sql_identifier_tokens( $sql, $backslash ) );
+		}
+		// Under the multibyte doubt the scan can't tell where a name or the target clause ends, so every word counts (#2111).
+		if ( $with_doubt && $this->sql_multibyte_quote_doubt( $sql ) ) {
+			$zones[] = $this->sql_doubt_words( $sql );
+		}
+		foreach ( $zones as $zone ) {
+			foreach ( $zone as $token ) {
 				$key = 'p' === $token[0] ? null : $this->protected_table_key( $token[1] );
 				if ( null !== $key && ! in_array( $key, $found, true ) ) {
 					$found[] = $key;
@@ -1773,12 +1850,42 @@ trait WPVibe_CLI_Db {
 		return $found;
 	}
 
+	/**
+	 * GBK, Big5 and SJIS can read a byte of 0x80 or higher and the backslash or backtick after it as one character, so
+	 * where a quoted name ends depends on the connection's charset, which the scan reads byte by byte (as the read path's
+	 * db_query_secret_safe_read() knows).
+	 */
+	private function sql_multibyte_quote_doubt( $sql ) {
+		return 1 === preg_match( '/[\x80-\xFF][\\\\`]/', (string) $sql );
+	}
+
+	/**
+	 * Every bare word of the statement, quoted, commented or not, as w tokens, and each dot as a p token (so another
+	 * database's db.table still reads as one): what a reading that ends names elsewhere could make a table.
+	 */
+	private function sql_doubt_words( $sql ) {
+		preg_match_all( '/[A-Za-z0-9_$]+|\./', (string) $sql, $m );
+		$words = array();
+		foreach ( $m[0] as $word ) {
+			$words[] = '.' === $word ? array( 'p', '.' ) : array( 'w', $word );
+		}
+		return $words;
+	}
+
 	/** Whether any identifier anywhere in the statement (not only its write target) is a protected table or holds secrets. */
 	private function sql_any_protected_table_named( $sql ) {
 		global $wpdb;
-		$sql = str_ireplace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
-		foreach ( array( true, false ) as $backslash ) {
-			$tokens = $this->sql_identifier_tokens( $sql, $backslash );
+		$sql   = str_ireplace( '{prefix}', (string) $wpdb->prefix, (string) $sql );
+		$lists = array( $this->sql_identifier_tokens( $sql, true ), $this->sql_identifier_tokens( $sql, false ) );
+		// Under the multibyte doubt a protected table can hide inside what the scan reads as one name (#2111). The read path's
+		// substring list (db_query_secret_safe_read) also catches a qualifier split by comments (otherdb/**/./**/x_options).
+		if ( $this->sql_multibyte_quote_doubt( $sql ) ) {
+			if ( preg_match( '/options|sitemeta|usermeta|users|api_keys|wfconfig|wc_webhooks|payment_tokens|wfls_|postmeta/i', $sql ) ) {
+				return true;
+			}
+			$lists[] = $this->sql_doubt_words( $sql );
+		}
+		foreach ( $lists as $tokens ) {
 			foreach ( $tokens as $i => $token ) {
 				// Another database's secret table counts too (#1776), or the preview's count would read it before approval.
 				if ( 'p' !== $token[0] && ( null !== $this->protected_table_key( $token[1] ) || null !== $this->secret_table_kind( $token[1] ) || null !== $this->other_schema_secret_kind( $tokens, $i ) ) ) {

@@ -393,6 +393,13 @@ class WPVibe_Code_Snippet {
 			);
 		}
 
+		// An active snippet's code runs on every published page's next request, which carries no WPVibe header, so no hook of
+		// "Ask before changing published content" sees it: while that is on, a bypass claim gets the bypass-off answer and the
+		// Worker asks a human, as for posts-table SQL (#2162, #2231). A person's approval still runs it.
+		if ( class_exists( 'WPVibe_Approval_Bypass' ) && WPVibe_Approval_Bypass::$request_bypassed && class_exists( 'WPVibe_Ask_Published' ) && WPVibe_Ask_Published::is_on() ) {
+			return new WP_Error( 'wpvibe_bypass_off', __( 'Not run: while "Ask before changing published content" is on, code snippets always need an approval, even with "Dangerously bypass approvals" on. Nothing was changed.', 'vibe-ai' ), array( 'status' => 403 ) );
+		}
+
 		$requested = sanitize_key( (string) $request->get_param( 'action' ) );
 		if ( in_array( $requested, self::RETIRE_ACTIONS, true ) ) {
 			// Turning off a WPVibe snippet loses nothing and the user can turn it back on, so it needs no approval; a delete does.

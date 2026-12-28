@@ -22,6 +22,11 @@ class WPVibe_Op_Proof_V2 {
 		if ( $bypass && ! in_array( $route, WPVibe_Approval_Bypass::PROOF_ROUTES, true ) ) {
 			return self::error( 'invalid', __( 'This operation cannot run without an approval.', 'vibe-ai' ) );
 		}
+		// A standing claim names one kind the site lists as always allowed (#2203), in the Worker's own spelling.
+		$kind = $bypass ? (string) $request->get_header( 'x_wpvibe_op_bypass_kind' ) : '';
+		if ( '' !== $kind && ( strlen( $kind ) > 128 || ! preg_match( '#^[a-z0-9_:/.-]+(?: [a-z0-9_:/.-]+)*$#iD', $kind ) ) ) {
+			return self::error( 'invalid', __( 'This operation cannot run without an approval.', 'vibe-ai' ) );
+		}
 		$exp = (int) $m[2];
 		if ( $exp < time() || $exp > time() + self::MAX_TTL ) {
 			return self::error( 'expired', __( 'The operation approval expired. Request a fresh approval in WPVibe.', 'vibe-ai' ) );
@@ -39,7 +44,8 @@ class WPVibe_Op_Proof_V2 {
 			$credential = hash( 'sha256', $password );
 		}
 		// A bypass claim signs under its own domain, so neither kind of proof verifies as the other.
-		$message = implode( "\n", array( $bypass ? 'wpvibe-op-proof-v2-bypass' : 'wpvibe-op-proof-v2', $m[1], static::audience(), $credential, $op_id, (string) $route, hash( 'sha256', (string) $subject ), $exp ) );
+		$domain  = '' !== $kind ? 'wpvibe-op-proof-v2-standing' : ( $bypass ? 'wpvibe-op-proof-v2-bypass' : 'wpvibe-op-proof-v2' );
+		$message = implode( "\n", array_merge( array( $domain, $m[1], static::audience(), $credential, $op_id, (string) $route, hash( 'sha256', (string) $subject ), $exp ), '' !== $kind ? array( $kind ) : array() ) );
 		$signature = base64_decode( strtr( $m[3], '-_', '+/' ), true );
 		$public_key = base64_decode( strtr( static::PUBLIC_KEYS[ $m[1] ], '-_', '+/' ), true );
 		try {
@@ -61,11 +67,20 @@ class WPVibe_Op_Proof_V2 {
 			// the Worker compares it with the connected address to name a mismatch (#760). The site's own address, nothing secret.
 			return self::error( 'invalid', __( 'The signed approval does not match this site, connection, or operation. Keep the existing connection and send the failed check to WPVibe support.', 'vibe-ai' ), array( 'audience_hex' => bin2hex( static::audience() ) ) );
 		}
-		if ( $bypass ) {
+		if ( '' !== $kind ) {
+			// The site's own list decides at the moment of execution; allows() then holds the run to that kind.
+			$accepted = WPVibe_Standing_Approvals::accepts_claim( $kind, $route );
+			if ( is_wp_error( $accepted ) ) {
+				return $accepted;
+			}
+			WPVibe_Standing_Approvals::$request_kind = $kind;
+		} elseif ( $bypass ) {
 			// The site's own setting decides at the moment of execution, whatever the Worker last saw.
 			if ( ! WPVibe_Approval_Bypass::is_on() ) {
 				return new WP_Error( 'wpvibe_bypass_off', __( 'Not run: this site does not bypass approvals, so this operation needs an approval. Nothing was changed.', 'vibe-ai' ), array( 'status' => 403 ) );
 			}
+		}
+		if ( $bypass ) {
 			WPVibe_Approval_Bypass::$request_bypassed = true;
 		}
 		return true;

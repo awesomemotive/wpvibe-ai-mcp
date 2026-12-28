@@ -104,11 +104,6 @@ class WPVibe_Content_Ops {
 		) );
 	}
 
-	/** Strip trailing spaces/tabs from each line, preserving line endings. */
-	private static function strip_trailing_whitespace( $str ) {
-		return preg_replace( '/[ \t]+(?=\r\n|\r|\n|$)/', '', $str );
-	}
-
 	// ------------------------------------------------------------------
 	// Pure replacement logic — no WordPress calls, unit-testable in isolation.
 	// ------------------------------------------------------------------
@@ -120,7 +115,8 @@ class WPVibe_Content_Ops {
 	 * old/new are desanitized the same way edit_file desanitizes them MCP-side.
 	 * Matching is byte-exact first, then lenient: straight/curly quotes and
 	 * common HTML entities (&amp;/&nbsp;) interchange with what the model
-	 * types after reading rendered HTML. new_content is written verbatim;
+	 * types after reading rendered HTML. new_content is written verbatim,
+	 * trailing spaces and tabs included, so an exact restore matches (#2243);
 	 * wptexturize re-curls straight quotes at render time, so display
 	 * typography stays consistent without rewriting what was sent.
 	 *
@@ -139,7 +135,7 @@ class WPVibe_Content_Ops {
 		}
 
 		$old = self::desanitize( $old_content );
-		$new = self::strip_trailing_whitespace( self::desanitize( $new_content ) );
+		$new = self::desanitize( $new_content );
 
 		if ( '' === $old ) {
 			return new WP_Error( 'empty_old', __( 'old_content cannot be empty.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) ) );
@@ -399,6 +395,8 @@ class WPVibe_Content_Ops {
 		$replaced    = array_sum( array_column( $applied, 'replaced' ) );
 		$escaped_for = $batch ? null : $applied[0]['escaped_for'];
 
+		$this->layout_undo_id  = null;
+		$this->layout_warnings = array();
 		$stored = $this->store( $type, $args, $updated );
 		if ( is_wp_error( $stored ) ) {
 			return $stored;
@@ -431,7 +429,8 @@ class WPVibe_Content_Ops {
 				'summary'   => "Content edited: {$label}",
 				'post_id'   => $post_id,
 				'admin_url' => get_edit_post_link( $post_id, 'raw' ),
-				'url'       => get_permalink( $post_id ),
+				// A synced pattern, a template or another type with no public address 404s there: no URL reloads tabs in place (#2168).
+				'url'       => is_post_type_viewable( (string) get_post_type( $post_id ) ) ? get_permalink( $post_id ) : '',
 			) );
 		} else {
 			WPVibe_Change_Tracker::mark( array( 'summary' => "Content edited: {$label}" ) );
@@ -473,6 +472,13 @@ class WPVibe_Content_Ops {
 			$response['message']    .= ' ' . ( 'json' === $escaped_for
 				? __( 'The text sits inside a JSON value, so it was JSON-escaped (quotes, backslashes, newlines) before writing; the stored JSON still parses and decodes to the text you sent.', 'vibe-ai' )
 				: __( 'The text sits inside block-comment attributes, so it was escaped the way WordPress serializes block attributes (\\u0022 for quotes, \\u002d\\u002d for --) before writing; the block still parses and its attribute decodes to the text you sent.', 'vibe-ai' ) );
+		}
+		// A low revision limit can prune the copy as soon as it is made.
+		if ( $this->layout_undo_id && get_post( $this->layout_undo_id ) ) {
+			$response['undo_revision_id'] = $this->layout_undo_id;
+		}
+		if ( $this->layout_warnings ) {
+			$response['warnings'] = $this->layout_warnings;
 		}
 		$revisions_off = 'option' === $type ? '' : WPVibe_Revision_Guard::revisions_off_note( array( (int) ( $args['post_id'] ?? 0 ) ) );
 		if ( '' !== $revisions_off ) {
@@ -619,6 +625,9 @@ class WPVibe_Content_Ops {
 	/** Mutates the WP_Error, merging candidates and value shape into its data. */
 	/** Set when a whitespace-lenient match was the one applied. */
 	private $last_match_mode = null;
+	/** The revision an Elementor layout edit kept of the published page, and what it warned, for the answer (#2186). */
+	private $layout_undo_id  = null;
+	private $layout_warnings = array();
 
 	/**
 	 * Collapse whitespace runs on both sides and match once. Returns the
@@ -1008,7 +1017,7 @@ class WPVibe_Content_Ops {
 	 */
 	private function escaped_retry( $context, $type, $args, $current, $old_content, $new_content, $replace_all, $whole_word, $escape_old ) {
 		$old     = self::desanitize( (string) $old_content );
-		$new     = self::strip_trailing_whitespace( self::desanitize( (string) $new_content ) );
+		$new     = self::desanitize( (string) $new_content );
 		$esc_new = self::escape_for_context( $context, $new, $current );
 		$esc_old = $escape_old ? self::escape_for_context( $context, $old, $current ) : $old;
 		if ( null === $esc_new || null === $esc_old || ( $esc_new === $new && $esc_old === $old ) ) {
@@ -1251,6 +1260,18 @@ class WPVibe_Content_Ops {
 		);
 	}
 
+	/**
+	 * The post's modified date moves to now, as wp_update_post would set it, without saving its row again: that would run
+	 * its content back through kses and the post filters, which a meta edit never asked for.
+	 */
+	private static function touch_modified( $post_id ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- the post's cache is cleaned below.
+		$updated = $wpdb->update( $wpdb->posts, array( 'post_modified' => current_time( 'mysql' ), 'post_modified_gmt' => current_time( 'mysql', true ) ), array( 'ID' => (int) $post_id ) );
+		clean_post_cache( (int) $post_id );
+		return false !== $updated;
+	}
+
 	// Core folds the stored template into every update and refuses the edit when the theme no longer offers it; an empty value skips that and leaves the meta untouched.
 	public static function keep_page_template( array $postarr ) {
 		return $postarr + array( 'page_template' => '' );
@@ -1304,10 +1325,36 @@ class WPVibe_Content_Ops {
 				if ( WPVibe_CLI::meta_read_value( $key, $raw ) !== $raw && WPVibe_CLI::holds_secret_mask( $updated ) ) {
 					return new WP_Error( 'secret_masked', WPVibe_CLI::secret_mask_meta_refusal( $key ), WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403 ) ) );
 				}
+				// An Elementor layout edit gets what elementor/save-page has (#2186): the post-lock refusal (#1488), a revision of
+				// the published page before it (#1489), and a new modified date, since Elementor's editor opens any autosave
+				// newer than that date over the live layout.
+				$layout = in_array( $key, array( '_elementor_data', '_elementor_page_settings' ), true );
+				if ( $layout ) {
+					$locked = WPVibe_Elementor::post_lock_conflict( $post_id );
+					if ( $locked ) {
+						return $locked;
+					}
+					$post = get_post( $post_id );
+					if ( $post && 'publish' === ( $post->post_status ?? '' ) ) {
+						$this->layout_undo_id = WPVibe_Elementor::snapshot_published_page( $post, $this->layout_warnings );
+					}
+				}
 				// update_metadata unslashes the key and the value; slash both so the write lands on the key checked above.
 				$ok = update_post_meta( $post_id, wp_slash( $key ), wp_slash( $updated ) );
 				if ( false === $ok && (string) get_post_meta( $post_id, $key, true ) !== (string) $updated ) {
+					// Nothing was written (the published-content guard refuses it, for one), so the copy of the layout before it is no copy of anything.
+					if ( $this->layout_undo_id ) {
+						wp_delete_post_revision( $this->layout_undo_id );
+						$this->layout_undo_id = null;
+					}
 					return new WP_Error( 'update_failed', __( 'Failed to update the meta value.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'wp_core', false, array( 'status' => 500 ) ) );
+				}
+				if ( $layout && ! self::touch_modified( $post_id ) ) {
+					$this->layout_warnings[] = array(
+						'code'    => 'modified_date_unchanged',
+						'message' => __( 'The layout was saved, but WordPress did not record a new modified date for the page, so Elementor\'s editor may open an older autosave over it. Tell the user to check the page in Elementor before publishing from the editor.', 'vibe-ai' ),
+						'context' => 'post_id=' . $post_id,
+					);
 				}
 				return true;
 

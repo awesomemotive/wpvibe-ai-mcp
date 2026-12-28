@@ -1102,6 +1102,12 @@ trait WPVibe_CLI_Post {
 		if ( isset( $meta_input['meta'] ) && count( $ids ) > 1 ) {
 			return $this->error_result( __( '--meta_input updates one post at a time, since meta has no revisions to undo a bulk write. Run `post update <id> --meta_input=...` once per post.', 'vibe-ai' ) );
 		}
+		foreach ( isset( $meta_input['meta'] ) ? (array) $positional : array() as $raw ) {
+			$refusal = $this->post_id_refusal( $raw );
+			if ( $refusal ) {
+				return $refusal;
+			}
+		}
 		$fields = array();
 		foreach ( $updatable as $field ) {
 			if ( isset( $flags[ $field ] ) ) {
@@ -1161,6 +1167,7 @@ trait WPVibe_CLI_Post {
 				if ( true !== $meta_cap ) {
 					return $meta_cap;
 				}
+				WPVibe_Ask_Published::name_post( $post_id );
 			}
 			$res = wp_update_post( WPVibe_Content_Ops::keep_page_template( array_merge( array( 'ID' => $post_id ), $fields ) ), true );
 			if ( is_wp_error( $res ) ) {
@@ -1201,6 +1208,24 @@ trait WPVibe_CLI_Post {
 				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => 'not found' );
 				continue;
 			}
+			// Core maps delete_post on a revision to do_not_allow for every role, and its REST revisions route asks that too, so
+			// nothing in core deletes one by ID. Here a revision goes through wp_delete_post_revision() for a user who can edit
+			// and delete the post it belongs to (#2209), only on the approved --force path.
+			if ( 'revision' === $post->post_type ) {
+				$refusal = $this->revision_delete_refusal( $post, $force );
+				if ( $refusal ) {
+					$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => $refusal );
+					continue;
+				}
+				if ( ! wp_delete_post_revision( $post_id ) ) {
+					$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => 'delete failed' );
+					continue;
+				}
+				$ok++;
+				$deleted++;
+				$results[] = array( 'id' => $post_id, 'status' => 'deleted' );
+				continue;
+			}
 			$cap_check = $this->check_post_caps( $post->post_type, 'delete', $post_id );
 			if ( is_wp_error( $cap_check ) ) {
 				$results[] = array( 'id' => $post_id, 'status' => 'error', 'error' => $cap_check->get_error_message() );
@@ -1229,6 +1254,22 @@ trait WPVibe_CLI_Post {
 	}
 
 
+	/** Why a revision can't be deleted here, or '' when it can. */
+	private function revision_delete_refusal( $post, $force ) {
+		if ( ! $force ) {
+			return __( 'A revision has no trash: pass --force to delete it permanently.', 'vibe-ai' );
+		}
+		$parent = (int) $post->post_parent;
+		if ( $parent <= 0 || ! get_post( $parent ) ) {
+			return __( 'The post this revision belongs to is gone, so its permissions can\'t be checked.', 'vibe-ai' );
+		}
+		if ( ! current_user_can( 'edit_post', $parent ) || ! current_user_can( 'delete_post', $parent ) ) {
+			/* translators: %d: post ID */
+			return sprintf( __( 'You need permission to edit and delete post #%d, which this revision belongs to.', 'vibe-ai' ), $parent );
+		}
+		return '';
+	}
+
 	private function handle_post_meta_update( $positional, $flags ) {
 		if ( count( $positional ) < 3 ) {
 			return $this->error_result( __( 'Usage: post meta update <post_id> <key> <value>', 'vibe-ai' ) );
@@ -1238,12 +1279,18 @@ trait WPVibe_CLI_Post {
 			return $extra;
 		}
 
+		$refusal = $this->post_id_refusal( $positional[0] );
+		if ( $refusal ) {
+			return $refusal;
+		}
 		$post_id = (int) $positional[0];
 		$post    = get_post( $post_id );
 		if ( ! $post ) {
 			/* translators: %s: post ID */
 			return $this->error_result( sprintf( __( 'Post %s not found.', 'vibe-ai' ), $positional[0] ) );
 		}
+		// The guard names the posts a command writes from its numbers as written; this is the post it writes.
+		WPVibe_Ask_Published::name_post( $post_id );
 		if ( WPVibe_Code_Snippet::is_code_post( $post ) ) {
 			return $this->wpcode_write_refusal();
 		}
@@ -1330,12 +1377,18 @@ trait WPVibe_CLI_Post {
 			return $extra;
 		}
 
+		$refusal = $this->post_id_refusal( $positional[0] );
+		if ( $refusal ) {
+			return $refusal;
+		}
 		$post_id = (int) $positional[0];
 		$post    = get_post( $post_id );
 		if ( ! $post ) {
 			/* translators: %s: post ID */
 			return $this->error_result( sprintf( __( 'Post %s not found.', 'vibe-ai' ), $positional[0] ) );
 		}
+		// The guard names the posts a command writes from its numbers as written; this is the post it writes.
+		WPVibe_Ask_Published::name_post( $post_id );
 		if ( WPVibe_Code_Snippet::is_code_post( $post ) ) {
 			return $this->wpcode_write_refusal();
 		}
@@ -1652,12 +1705,18 @@ trait WPVibe_CLI_Post {
 			return $this->error_result( __( 'Usage: post meta delete <post_id> <key>', 'vibe-ai' ) );
 		}
 
+		$refusal = $this->post_id_refusal( $positional[0] );
+		if ( $refusal ) {
+			return $refusal;
+		}
 		$post_id = (int) $positional[0];
 		$post    = get_post( $post_id );
 		if ( ! $post ) {
 			/* translators: %s: post ID */
 			return $this->error_result( sprintf( __( 'Post %s not found.', 'vibe-ai' ), $positional[0] ) );
 		}
+		// The guard names the posts a command writes from its numbers as written; this is the post it writes.
+		WPVibe_Ask_Published::name_post( $post_id );
 		if ( WPVibe_Code_Snippet::is_code_post( $post ) ) {
 			return $this->wpcode_write_refusal();
 		}
@@ -1714,6 +1773,10 @@ trait WPVibe_CLI_Post {
 			return $this->error_result( sprintf( __( 'Usage: post term %s <id> <taxonomy> <term>... [--by=slug|id]', 'vibe-ai' ), $mode ) );
 		}
 
+		$refusal = $this->post_id_refusal( $positional[0] );
+		if ( $refusal ) {
+			return $refusal;
+		}
 		$post_id = (int) $positional[0];
 		$post    = get_post( $post_id );
 		if ( ! $post ) {

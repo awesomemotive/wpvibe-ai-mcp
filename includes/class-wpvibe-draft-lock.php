@@ -170,6 +170,9 @@ class WPVibe_Draft_Lock {
 	public static function register( $draft, $source ) {
 		// A new draft starts with no record of the live theme's files; create_draft_theme writes its own (#1732).
 		delete_option( 'wpvibe_draft_source_files' );
+		// Nor with theme mods: draft slugs are reused, and an earlier draft that was once active left its own, which
+		// publish would carry to the source as this draft's (#2311).
+		delete_option( 'theme_mods_' . $draft );
 		update_option( 'wpvibe_draft_source', $source );
 		if ( get_option( 'wpvibe_draft_source' ) !== $source ) {
 			return self::record_write_failed();

@@ -744,7 +744,7 @@ class WPVibe_Elementor {
 	 * Another user has this post open in the editor (#1488): refuse rather than overwrite their unsaved work.
 	 * Core's post lock names who holds it; Elementor's own MCP guard (where present) also sees unsaved editor changes.
 	 */
-	private static function post_lock_conflict( $post_id ) {
+	public static function post_lock_conflict( $post_id ) {
 		if ( ! function_exists( 'wp_check_post_lock' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/post.php';
 		}
@@ -769,7 +769,7 @@ class WPVibe_Elementor {
 	 * page settings, as Elementor's History > Revisions does, so restore-revision (or Elementor's editor) can put it back.
 	 * Returns the revision id, or null (with a warning when revisions are off).
 	 */
-	private static function snapshot_published_page( $post, array &$warnings ) {
+	public static function snapshot_published_page( $post, array &$warnings ) {
 		// A page with no Elementor layout yet has none to put back; core's revisions keep its content.
 		if ( 'publish' !== $post->post_status || self::elements_meta_is_empty( get_post_meta( $post->ID, '_elementor_data', true ) ) ) {
 			return null;

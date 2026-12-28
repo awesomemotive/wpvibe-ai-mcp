@@ -604,6 +604,11 @@ trait WPVibe_CLI_Misc {
 				$results[] = array( 'target' => $user->user_login, 'id' => $user->ID, 'status' => 'error', 'error' => __( 'refused: this is the account WPVibe is connected as; deleting it would disconnect WPVibe. Have another administrator delete it in wp-admin, after reconnecting WPVibe as a different user.', 'vibe-ai' ) );
 				continue;
 			}
+			// Deleting or reassigning their posts would change published content the setting protects (#2175).
+			if ( WPVibe_Ask_Published::refuses_user_delete( $user->ID ) ) {
+				$results[] = array( 'target' => $user->user_login, 'id' => $user->ID, 'status' => 'error', 'error' => __( 'refused: this user wrote published content and "Ask before changing published content" is on, so deleting the user would delete their posts or reassign them.', 'vibe-ai' ) );
+				continue;
+			}
 			if ( in_array( (int) $user->ID, $admin_ids, true ) ) {
 				if ( $admins_remaining <= 1 ) {
 					$results[] = array( 'target' => $user->user_login, 'id' => $user->ID, 'status' => 'error', 'error' => __( 'refused: this is the last administrator (lockout protection)', 'vibe-ai' ) );
@@ -972,11 +977,23 @@ trait WPVibe_CLI_Misc {
 			'action_label' => 'Refresh',
 		) );
 
-		return $this->success_result( array(
+		$result = $this->success_result( array(
 			/* translators: 1: success count, 2: total */
 			'message' => sprintf( __( 'Executed %1$d of %2$d hook(s).', 'vibe-ai' ), $ok, count( $positional ) ),
 			'results' => $results,
 		) );
+		// A hook that didn't run is a failure: a detached run reports only the exit code, and the inline failure text only stderr (#2187).
+		if ( $ok < count( $positional ) ) {
+			$failed = array();
+			foreach ( $results as $row ) {
+				if ( 'error' === $row['status'] ) {
+					$failed[] = $row['hook'] . ': ' . $row['error'];
+				}
+			}
+			$result['exit_code'] = 1;
+			$result['stderr']    = implode( '; ', $failed );
+		}
+		return $result;
 	}
 
 

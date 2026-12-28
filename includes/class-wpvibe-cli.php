@@ -376,6 +376,8 @@ class WPVibe_CLI {
 		'wpvibe_allow_app_passwords',
 		// Only the wp-admin form turns approval bypass on (WPVibe_Approval_Bypass).
 		'wpvibe_bypass_approvals',
+		// Only the wp-admin form changes the always allowed kinds of task (WPVibe_Standing_Approvals).
+		'wpvibe_standing_approvals',
 		// It protects while on, so no AI path may turn it off either (WPVibe_Ask_Published).
 		'wpvibe_ask_published_content',
 		// Loopback hand-off state: the public run routes trust it, so a seeded row would run as the stored admin.
@@ -419,6 +421,8 @@ class WPVibe_CLI {
 		'wpvibe_theme_swap',
 		// The site owner's choice to apply WP 2FA to WPVibe: option commands must not undo it.
 		'wpvibe_wp2fa_exception_off',
+		// Only the wp-admin card switches WPVibe's automatic cache purge (WPVibe_Cache_Autopurge_Setting, #2312).
+		'wpvibe_cache_autopurge_off',
 		'_transient_wpvibe_theme_sweep_*',
 		'_transient_timeout_wpvibe_theme_sweep_*',
 		'_site_transient_wpvibe_theme_sweep_*',
@@ -1376,8 +1380,16 @@ class WPVibe_CLI {
 		// dry-run builders run preview SQL.
 		if ( $skip_destructive && ! $refusal ) {
 			$always_ask = $destructive && class_exists( 'WPVibe_Approval_Bypass' ) ? WPVibe_Approval_Bypass::allows( $destructive['operation'] ) : true;
+			if ( ! is_wp_error( $always_ask ) && class_exists( 'WPVibe_Standing_Approvals' ) ) {
+				// A command this run doesn't classify has no kind, so a standing claim never covers it.
+				$always_ask = WPVibe_Standing_Approvals::allows( $destructive ? $destructive['operation'] : '' );
+			}
 			if ( is_wp_error( $always_ask ) ) {
 				return $always_ask;
+			}
+			$published = $destructive ? $this->published_content_bypass_refusal( $command_key, $args, $key_length ) : null;
+			if ( $published ) {
+				return $published;
 			}
 			$drift = $this->check_approved_state_drift( $destructive );
 			if ( is_wp_error( $drift ) ) {

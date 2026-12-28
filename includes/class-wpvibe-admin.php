@@ -501,7 +501,11 @@ class WPVibe_Admin {
 
 				<?php echo WPVibe_Live_Reload::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
 
+				<?php echo WPVibe_Cache_Autopurge_Setting::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
+
 				<?php echo WPVibe_Approval_Bypass::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
+
+				<?php echo WPVibe_Standing_Approvals::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
 
 				<?php echo WPVibe_Ask_Published::settings_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in settings_html(). ?>
 
@@ -577,6 +581,10 @@ class WPVibe_Admin {
 			<?php if ( ! $ready ) : ?>
 				<div class="notice notice-warning" style="margin-top:1em;">
 					<p><?php esc_html_e( 'The Approval Log table could not be created on this database; WPVibe will try again.', 'vibe-ai' ); ?></p>
+					<?php $create_error = WPVibe_Audit_Log::create_error(); ?>
+					<?php if ( '' !== $create_error ) : ?>
+						<p><?php esc_html_e( 'Details:', 'vibe-ai' ); ?> <code><?php echo esc_html( $create_error ); ?></code></p>
+					<?php endif; ?>
 				</div>
 			<?php elseif ( empty( $entries ) ) : ?>
 				<div class="notice notice-info" style="margin-top:1em;">

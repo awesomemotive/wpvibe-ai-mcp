@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.26.0] - 2026-12-28
+
+- Feature: The "Ask before changing published content" setting on the WPVibe page in wp-admin. While it's on, WPVibe can't change a published post, page or product (its content, title, status, date, slug, parent, order, author, custom fields, moving it to the trash or deleting it): it stops and says the setting is on. That covers custom fields that Meta Box, JetEngine or Pods keep in their own tables, SeedProd page saves, deleting a published post's featured image or its revisions, deleting a user who wrote published posts, and long-running commands WPVibe hands off to run in the background. A database query that writes to the posts tables or a code snippet table, search and replace, and code snippets ask for your approval each time, even with "Dangerously bypass approvals" on. Not covered yet, as the setting says: categories, tags and other terms; synced patterns, templates and menus; page builder library items; the media library; sticky posts; and activating a plugin or switching the theme. Changes other plugins make on their own, such as WooCommerce stock after an order, go through as before. Drafts and new posts are not affected. It's off until a site administrator turns it on.
+- Feature: "Always allowed" on the WPVibe page in wp-admin. A site administrator ticks kinds of task, such as permanently deleting posts or running scheduled events, and WPVibe runs those with no approval prompt; everything else still asks. Kinds that run new code, send refunds or change user accounts carry a warning. Nothing is ticked by default, every run is in the Activity Log, only that form can change the list, and on a multisite network only a super admin can add to it. While white label mode hides the WPVibe page, a notice in wp-admin names what's ticked and has a button to turn it off.
+- Feature: A button on the WPVibe page in wp-admin turns off the automatic cache purge after your AI changes something. A cache purge you or your AI ask for still runs, and publishing or restoring a theme, and turning off or deleting a code snippet, still clear caches.
+- Feature: Adding `define( 'WPVIBE_REST_PATH_WP_JSON', true );` to wp-config.php makes WPVibe's calls to your site use /wp-json/wpvibe/v1/ instead of ?rest_route=, so a firewall rule can allow just that path. It needs pretty permalinks.
+- Feature: Your AI can permanently delete chosen revisions of a post with post delete --force, after your approval, when your account can edit and delete that post. While "Ask before changing published content" is on, a published post's revisions are kept.
+- Fix: Editing an Elementor layout through WPVibe checks whether someone else has the page open, keeps a revision of the published page first, and moves the page's modified date, so Elementor's editor doesn't open an older autosave over the new layout.
+- Fix: Editing a synced pattern, a template or a navigation menu no longer reloads your open tabs to a page that doesn't exist.
+- Fix: Running a scheduled event that takes a long time, such as a full backup, now reports its result. A hook with no scheduled event is reported as failed.
+- Fix: Publishing a draft theme that was the active theme keeps its Customizer settings, such as the logo and Additional CSS, when the original theme's folder is gone or has no settings of its own.
+- Fix: Editing content keeps the spaces and tabs at the ends of lines, so putting back earlier text restores it exactly.
+- Fix: A PDF added to the media library from a URL keeps one .pdf at the end of its name.
+- Fix: The draft preview banner wraps on a phone and no longer covers the end of the page.
+- Fix: Reading a page on a site that runs Breakdance 1.x now says to update Breakdance, instead of saying it isn't a Breakdance page.
+- Fix: Another plugin that fires WordPress's pre_post_update hook with only the post ID no longer causes a fatal error when it saves a post.
+- Fix: The connection check on the WPVibe page no longer reports missing REST routes because a page cache answered it with an old copy.
+- Fix: Commands that change a post's custom fields or terms refuse a post ID that isn't all digits, such as 12abc, instead of changing post 12.
+- Fix: When the Approval Log table can't be created, the Approval Log page shows the database's own error, so you or your host can fix the cause.
+- Hardening: A database query with a non-ASCII character right before a backslash or backtick can't hide the users, user meta or options table from the approval checks, since some database character sets read the two as one character. A write like that asks for your approval each time, and one that names a protected table is refused with a note on how to rewrite it.
+- Hardening: Whether approvals are bypassed on your site is reported only to connections that use an Application Password, not to every logged-in user.
+
 ## [1.25.2] - 2026-12-10
 
 - Fix: Approving WPVibe's connection keeps the choices other plugins add to Application Passwords, such as Kadence Security's Read Only setting.
