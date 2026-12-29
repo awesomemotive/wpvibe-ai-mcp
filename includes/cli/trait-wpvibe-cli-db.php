@@ -209,9 +209,14 @@ trait WPVibe_CLI_Db {
 	 * (mysqli_report(MYSQLI_REPORT_STRICT)), wpdb throws mysqli_sql_exception instead of setting last_error; the
 	 * uncaught throw became WordPress's critical error and left the read-only transaction and the statement timeout
 	 * open (#1218). The throw becomes last_error again, so every caller's error path runs as it always has.
+	 *
+	 * A failed read stays out of the site's PHP error log (#2341): the names in it are often the AI's guesses. $log keeps
+	 * one there: for WPVibe's own SQL, when its caller doesn't pass the error on. 'query' runs the writes, logged as before.
 	 */
-	private function db_query_call( $method, $sql, $output = null ) {
+	private function db_query_call( $method, $sql, $output = null, $log = false ) {
 		global $wpdb;
+		$quiet    = 'query' !== $method && ! $log;
+		$suppress = $quiet ? $wpdb->suppress_errors( true ) : null;
 		try {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 			return null === $output ? $wpdb->$method( $sql ) : $wpdb->$method( $sql, $output ); // nosemgrep: direct-db-query
@@ -223,6 +228,10 @@ trait WPVibe_CLI_Db {
 			}
 			$wpdb->last_error = '' !== (string) $e->getMessage() ? (string) $e->getMessage() : 'mysqli_sql_exception';
 			return false;
+		} finally {
+			if ( $quiet ) {
+				$wpdb->suppress_errors( $suppress );
+			}
 		}
 	}
 
@@ -1617,7 +1626,7 @@ trait WPVibe_CLI_Db {
 	private function code_storage_fingerprint() {
 		global $wpdb;
 		$rows  = array();
-		$posts = $this->db_query_call( 'get_results', "SELECT * FROM {$wpdb->posts} WHERE post_type IN ('wpcode','elementor_snippet') ORDER BY ID", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$posts = $this->db_query_call( 'get_results', "SELECT * FROM {$wpdb->posts} WHERE post_type IN ('wpcode','elementor_snippet') ORDER BY ID", ARRAY_A, true ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		if ( $wpdb->last_error || ! is_array( $posts ) ) {
 			return null;
 		}
@@ -1629,7 +1638,7 @@ trait WPVibe_CLI_Db {
 			"SELECT * FROM {$wpdb->term_relationships} WHERE object_id IN ({$ids}) ORDER BY object_id, term_taxonomy_id",
 			"SELECT tt.*, t.name, t.slug, t.term_group FROM {$wpdb->term_taxonomy} tt JOIN {$wpdb->terms} t ON t.term_id = tt.term_id WHERE tt.taxonomy LIKE 'wpcode%' ORDER BY tt.term_taxonomy_id",
 		) as $query ) {
-			$result = $this->db_query_call( 'get_results', $query, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$result = $this->db_query_call( 'get_results', $query, ARRAY_A, true ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			if ( $wpdb->last_error || ! is_array( $result ) ) {
 				return null;
 			}
@@ -2237,7 +2246,7 @@ trait WPVibe_CLI_Db {
 			'sitemeta'  => __( 'the network options table (sitemeta). Change network settings in Network Admin instead.', 'vibe-ai' ),
 			'site'      => __( 'the network table (site). Change network settings in Network Admin instead.', 'vibe-ai' ),
 			'blogs'     => __( 'the network sites table (blogs). Change a site\'s address in Network Admin > Sites instead.', 'vibe-ai' ),
-			'audit_log' => __( 'the WPVibe audit log. The log is append-only and cannot be edited or cleared through SQL.', 'vibe-ai' ),
+			'audit_log' => __( 'the WPVibe audit log. The log is append-only and cannot be edited or cleared through SQL. To remove a person\'s name, email or username from it, an Administrator uses the form on the WPVibe > Approval Log page in wp-admin.', 'vibe-ai' ),
 		);
 		return $this->error_result( sprintf(
 			/* translators: %s: the protected table and the command to use instead */

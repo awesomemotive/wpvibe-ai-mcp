@@ -33,6 +33,28 @@ class WPVibe_Elementor {
 
 	private function __construct() {
 		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
+		add_action( 'wp_after_execute_ability', array( __CLASS__, 'refresh_published_animations' ), 10, 3 );
+	}
+
+	/**
+	 * elementor/publish-document copies a staged edit to the page without a full save, so Elementor (4.4.3) leaves its cache of
+	 * the page's animations as it was, and visitors keep the old ones when the published-content guard kept the staged ones
+	 * out of it (#2352). Rebuilt here, as a full save does, not emptied: the next view fills an empty cache from what it
+	 * renders, and a preview renders the next staged edit.
+	 */
+	public static function refresh_published_animations( $name, $input, $result ) {
+		if ( 'elementor/publish-document' !== $name || ! is_array( $result ) || empty( $result['post_id'] ) || ! class_exists( '\Elementor\Modules\Interactions\Cache\Interactions_Postmeta' ) ) {
+			return;
+		}
+		$id = (int) $result['post_id'];
+		// The guard refuses this write too, and would turn publishing a page with nothing staged from a success into a 403.
+		if ( 'publish' === ( $result['previous_status'] ?? '' ) && WPVibe_Ask_Published::is_on() && WPVibe_Auth_Diagnostics::is_wpvibe_request() && in_array( get_post_type( $id ), WPVibe_Ask_Published::GUARDED_TYPES, true ) ) {
+			return;
+		}
+		$elements = json_decode( (string) get_post_meta( $id, '_elementor_data', true ), true );
+		if ( is_array( $elements ) ) {
+			( new \Elementor\Modules\Interactions\Cache\Interactions_Postmeta() )->process_content( $id, array( 'elements' => $elements ) );
+		}
 	}
 
 	/**

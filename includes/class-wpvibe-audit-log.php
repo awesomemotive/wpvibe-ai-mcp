@@ -7,7 +7,8 @@
  * Surfaces in WP admin → WPVibe → Approval Log so users can see what their
  * AI assistant has done to their site.
  *
- * Rows are never updated. Only the oldest are deleted, past the most recent
+ * Rows are never updated, except when an administrator removes a person's name,
+ * email or login (WPVibe_Audit_Log_Erase). Only the oldest are deleted, past the most recent
  * 1,000 (filter wpvibe_audit_log_max_rows); uninstall.php drops the table.
  *
  * Decisions (approved / declined / expired) live in the Worker's
@@ -277,6 +278,31 @@ class WPVibe_Audit_Log {
 				return $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", $id ) );
 			},
 			null
+		);
+	}
+
+	/** The next entries by id, oldest first; false when they could not be read. */
+	public static function entries_after( $id, $limit ) {
+		$table = self::table_name();
+		return self::run(
+			function ( $wpdb ) use ( $table, $id, $limit ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$rows = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} WHERE id > %d ORDER BY id ASC LIMIT %d", $id, $limit ) );
+				return is_array( $rows ) && '' === (string) $wpdb->last_error ? $rows : false;
+			},
+			false
+		);
+	}
+
+	/** Only for WPVibe_Audit_Log_Erase: nothing else changes an entry. */
+	public static function replace_text( $id, $columns ) {
+		$table = self::table_name();
+		return false !== self::run(
+			function ( $wpdb ) use ( $table, $id, $columns ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				return $wpdb->update( $table, $columns, array( 'id' => $id ), '%s', '%d' );
+			},
+			false
 		);
 	}
 

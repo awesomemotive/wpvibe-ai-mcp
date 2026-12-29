@@ -5,7 +5,8 @@
  *   endpoint  — REST URL for /wpvibe/v1/last-change
  *   nonce     — wp_rest nonce
  *   isAdmin   — "1" or ""
- *   postId    — current post ID being edited (admin only), or "0"
+ *   postId    — ID of the post being edited (admin) or shown (front end), or "0"
+ *   postUrl   — that post's address when the page loaded (front end only), or ""
  *   userId    — current WordPress user ID
  */
 (function () {
@@ -27,6 +28,9 @@
 
 	var lastTimestamp = 0;
 	var toastTimer   = null;
+	var toastKey     = 'wpvibeReloadToast';
+	var lastToast    = null;
+	var reloading    = false;
 
 	function pollUrl() {
 		return lastTimestamp
@@ -75,19 +79,31 @@
 			} else {
 				showToast( change.summary || 'Something changed', url, label );
 			}
-		} else if ( url ) {
-			if ( location.href === url || location.href === url + '/' ) {
-				location.reload();
-			} else {
-				window.location.href = url;
-			}
 		} else {
-			location.reload();
+			var here       = location.href.split( '#' )[0];
+			var isThisPost = currentPostId && currentPostId === changedPostId;
+			// A draft theme's change shows on every page of its preview, not only the one it links to.
+			var isPreview  = previewToken( url ) && previewToken( url ) === previewToken( here );
+			if ( ! url || here === url || here === url + '/' || isPreview || ( isThisPost && url === config.postUrl ) ) {
+				reloading = true;
+				location.reload();
+			} else if ( isThisPost ) {
+				// This tab's own post, now at another address: a reload could 404.
+				window.location.href = url;
+			} else {
+				// The user is reading another page: offer the link, never move the tab (#2347).
+				showToast( change.summary || 'Something changed', url, label === 'Refresh' ? 'View' : label );
+			}
 		}
+	}
+
+	function previewToken( address ) {
+		return ( /[?&]wpvibe_preview=([^&#]+)/.exec( address ) || [] )[1];
 	}
 
 	function showToast( summary, targetUrl, actionLabel ) {
 		removeToast();
+		lastToast = [ summary, targetUrl, actionLabel ];
 
 		var btnLabel = actionLabel || ( targetUrl ? 'View' : 'Refresh' );
 		var actionBtn = '';
@@ -99,6 +115,9 @@
 
 		var toast = document.createElement( 'div' );
 		toast.id = 'wpvibe-reload-toast';
+		toast.onclick = function ( event ) {
+			if ( event.target.tagName === 'A' ) lastToast = null; // Used: not kept through a reload.
+		};
 		toast.innerHTML =
 			'<span class="wpvibe-toast-dot"></span>' +
 			'<span class="wpvibe-toast-text">' + escHtml( summary ) + '</span>' +
@@ -127,6 +146,19 @@
 		d.textContent = str;
 		return d.innerHTML;
 	}
+
+	// Our own reload must not take away a link the user has not used yet: a new post is often followed by a change with no link.
+	window.addEventListener( 'pagehide', function () {
+		if ( ! reloading || ! lastToast || ! lastToast[1] || ! document.getElementById( 'wpvibe-reload-toast' ) ) return;
+		try {
+			window.sessionStorage.setItem( toastKey, JSON.stringify( lastToast ) );
+		} catch ( e ) {}
+	} );
+	try {
+		var kept = JSON.parse( window.sessionStorage.getItem( toastKey ) );
+		window.sessionStorage.removeItem( toastKey );
+		if ( kept ) showToast( kept[0], kept[1], kept[2] );
+	} catch ( e ) {}
 
 	// Mark that the full script loaded (prevents head fallback from running).
 	window.__wpvibe_live_reload = true;

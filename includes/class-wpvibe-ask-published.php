@@ -57,9 +57,15 @@ class WPVibe_Ask_Published {
 	/**
 	 * Meta that is never the content: core's edit bookkeeping, the marks its _publish_post_hook() leaves for do_pings() on
 	 * every save of a published post (#2324), and the page builders' caches, which they rebuild from the content (Elementor
-	 * deletes its CSS files before it deletes _elementor_css, and writes it again on a page view).
+	 * deletes its CSS files before it deletes _elementor_css, and writes it again on a page view; it recomputes its index of
+	 * the global classes a page uses from the page on every save, a staged one too).
 	 */
-	const UNGUARDED_META = array( '_edit_lock', '_edit_last', '_pingme', '_encloseme', '_trackbackme', '_elementor_css', '_elementor_element_cache', '_elementor_page_assets', '_elementor_inline_svg' );
+	const UNGUARDED_META = array( '_edit_lock', '_edit_last', '_pingme', '_encloseme', '_trackbackme', '_elementor_css', '_elementor_element_cache', '_elementor_page_assets', '_elementor_inline_svg', '_elementor_used_global_class', '_elementor_used_global_class_preview', '_elementor_global_class_usage_indexed', '_elementor_global_class_usage_indexed_preview' );
+	/**
+	 * Elementor's cache of a page's animations. Visitors' pages read it, and saving a staged edit writes the staged ones to
+	 * it (Elementor 4.4.3), so it can't be let through like the caches above.
+	 */
+	const ELEMENTOR_ANIMATIONS = 'elementor-interactions-cache';
 	/**
 	 * A param that names a post a request writes: any name ending in "id" (core's and WooCommerce's id, content/edit's
 	 * post_id, Rank Math's objectID, AIOSEO's postId), and these. Naming too many only keeps the guard on a post.
@@ -84,6 +90,8 @@ class WPVibe_Ask_Published {
 	private static $inserting = array();
 	/** @var bool[][] blog ID => post ID => true: the posts this request inserted, its own to finish or take back (#2310). */
 	private static $created = array();
+	/** @var bool[][] blog ID => post ID => true: the posts whose autosave wp_insert_post is updating now. */
+	private static $autosaving = array();
 	/** The outermost REST request: nested dispatches (Elementor's own, for one) leave the refusal to it. */
 	private static $outer_request = null;
 	/** @var bool[][] blog ID => post ID => true: the posts this request's REST requests name, the only ones whose meta is guarded (#2174). */
@@ -127,8 +135,11 @@ class WPVibe_Ask_Published {
 		add_filter( 'pods_meta_delete_post_meta', array( __CLASS__, 'stop_pods_write' ), 10, 2 );
 		add_filter( 'pre_trash_post', array( __CLASS__, 'guard_trash' ), PHP_INT_MAX, 2 );
 		add_filter( 'pre_delete_post', array( __CLASS__, 'guard_delete' ), PHP_INT_MAX, 2 );
+		add_filter( 'wp_save_post_revision_revisions_before_deletion', array( __CLASS__, 'keep_revisions' ), PHP_INT_MAX, 2 );
 		add_filter( 'pre_delete_attachment', array( __CLASS__, 'guard_featured_image_delete' ), PHP_INT_MAX, 2 );
 		add_action( 'transition_post_status', array( __CLASS__, 'published_here' ), 10, 3 );
+		add_action( 'pre_post_update', array( __CLASS__, 'autosave_update_starts' ), 10, 1 );
+		add_action( 'transition_post_status', array( __CLASS__, 'autosave_update_ends' ), 10, 3 );
 		add_action( 'wp_insert_post', array( __CLASS__, 'after_insert' ), 10, 3 );
 		add_action( 'add_attachment', array( __CLASS__, 'after_insert' ), 10, 1 );
 		add_filter( 'rest_request_before_callbacks', array( __CLASS__, 'note_outer_request' ), 0, 3 );
@@ -171,6 +182,20 @@ class WPVibe_Ask_Published {
 		$blog = get_current_blog_id();
 		if ( empty( self::$published_at_start[ $blog ][ (int) $post->ID ] ) ) {
 			self::$published_at_start[ $blog ][ (int) $post->ID ] = false;
+		}
+	}
+
+	/** pre_post_update to transition_post_status: where wp_insert_post writes the template of the autosave it updates. */
+	public static function autosave_update_starts( $post_id ) {
+		$parent = wp_is_post_autosave( (int) $post_id );
+		if ( $parent ) {
+			self::$autosaving[ get_current_blog_id() ][ (int) $parent ] = true;
+		}
+	}
+
+	public static function autosave_update_ends( $new_status, $old_status, $post ) {
+		if ( is_object( $post ) && ! empty( $post->post_parent ) ) {
+			unset( self::$autosaving[ get_current_blog_id() ][ (int) $post->post_parent ] );
 		}
 	}
 
@@ -294,7 +319,22 @@ class WPVibe_Ask_Published {
 		if ( is_array( $current ) && 1 === count( $current ) && self::same_value( $current[0], $meta_value ) ) {
 			return null;
 		}
-		self::refuse( $post, 'meta ' . $meta_key );
+		// Core's own write while it updates the page's autosave: a revision has no templates, so core resets it to "default",
+		// and update_post_meta() turns that into a write on the published page, which keeps its template.
+		if ( '_wp_page_template' === (string) $meta_key && 'default' === $meta_value && ! empty( self::$autosaving[ get_current_blog_id() ][ (int) $post->ID ] ) ) {
+			return false;
+		}
+		return self::refuse_meta( $post, $meta_key );
+	}
+
+	/**
+	 * Refuses a meta write. Elementor's own write of the animations while it saves is left out without a refusal: the edit
+	 * itself was staged, and the published page keeps the animations it has.
+	 */
+	private static function refuse_meta( $post, $meta_key ) {
+		if ( self::ELEMENTOR_ANIMATIONS !== (string) $meta_key || ! doing_action( 'elementor/document/after_save' ) ) {
+			self::refuse( $post, 'meta ' . $meta_key );
+		}
 		return false;
 	}
 
@@ -304,8 +344,7 @@ class WPVibe_Ask_Published {
 		if ( ! $post ) {
 			return $check;
 		}
-		self::refuse( $post, 'meta ' . $meta_key );
-		return false;
+		return self::refuse_meta( $post, $meta_key );
 	}
 
 	/**
@@ -333,7 +372,8 @@ class WPVibe_Ask_Published {
 	}
 
 	public static function first_meta_update( $check, $post_id, $meta_key, $meta_value ) {
-		return self::note_meta_answer( $check, $post_id, $meta_key, self::guard_meta_update( $check, $post_id, $meta_key, $meta_value ) );
+		$answer = self::keeps_embed( $check, $post_id, $meta_key ) ? false : self::guard_meta_update( $check, $post_id, $meta_key, $meta_value );
+		return self::note_meta_answer( $check, $post_id, $meta_key, $answer );
 	}
 
 	public static function first_meta_change( $check, $post_id, $meta_key ) {
@@ -462,7 +502,24 @@ class WPVibe_Ask_Published {
 	 * order, a rating, a builder's cache), not a change the request asked for (#2174).
 	 */
 	private static function guarded_meta_post( $check, $post_id, $meta_key ) {
-		return null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && self::named( $post_id ) ? self::guarded_post( $post_id ) : null;
+		return null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && ! self::embed_cache_write( $meta_key ) && self::named( $post_id ) ? self::guarded_post( $post_id ) : null;
+	}
+
+	/**
+	 * Core's own write of an embed's fetched HTML, made while it renders the content, as it does for the answer to a save
+	 * (#2331). Visitors are served that HTML, so any other write of it stays guarded.
+	 */
+	private static function embed_cache_write( $meta_key ) {
+		return 0 === strpos( (string) $meta_key, '_oembed_' ) && doing_filter( 'the_content' );
+	}
+
+	/**
+	 * Whether that write would replace HTML a published post already has. Core fetches an embed again when it renders the
+	 * post's autosave or revision, and stores the result on the post itself, a plain link when the provider doesn't answer.
+	 * The post keeps what it has, without a refusal: the request didn't ask for this write.
+	 */
+	private static function keeps_embed( $check, $post_id, $meta_key ) {
+		return null === $check && self::embed_cache_write( $meta_key ) && self::named( $post_id ) && ! empty( get_post_meta( (int) $post_id, (string) $meta_key, true ) ) && self::guarded_post( $post_id );
 	}
 
 	private static function named( $post_id ) {
@@ -636,6 +693,15 @@ class WPVibe_Ask_Published {
 			return null;
 		}
 		return self::guarded_post( $post->post_parent );
+	}
+
+	/**
+	 * The revisions core is about to trim to the site's limit after saving a new one: none for a post the guard covers, so
+	 * its undo history stays and the trim is not refused as a delete the request asked for (#2326). The next revision saved
+	 * outside WPVibe trims them. Core has the filter since WordPress 6.2; before that the trim is still refused.
+	 */
+	public static function keep_revisions( $revisions, $post_id ) {
+		return self::guarded_post( $post_id ) ? array() : $revisions;
 	}
 
 	private static function guard_removal( $check, $post, $what ) {

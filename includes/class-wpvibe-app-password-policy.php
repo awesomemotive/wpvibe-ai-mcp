@@ -31,11 +31,15 @@ class WPVibe_App_Password_Policy {
 	// The user whose WPVibe password is being checked on this WPVibe request, for WP 2FA's API-login question (#1431).
 	private static $wp2fa_wpvibe_user = 0;
 
+	/** Runs when the plugin file loads and again on plugins_loaded. */
 	public static function init() {
 		add_filter( 'rest_pre_dispatch', array( __CLASS__, 'note_rest_availability' ), 10, 1 );
 		if ( ! self::enabled() ) {
 			return;
 		}
+		// Removed first: added again in place, a filter would stay ahead of one another plugin added at PHP_INT_MAX in between.
+		remove_filter( 'wp_is_application_passwords_available', array( __CLASS__, 'allow' ), PHP_INT_MAX );
+		remove_filter( 'wp_is_application_passwords_available_for_user', array( __CLASS__, 'allow_for_user' ), PHP_INT_MAX );
 		add_filter( 'wp_is_application_passwords_available', array( __CLASS__, 'allow' ), PHP_INT_MAX );
 		add_filter( 'wp_is_application_passwords_available_for_user', array( __CLASS__, 'allow_for_user' ), PHP_INT_MAX, 2 );
 		add_action( 'wp_authenticate_application_password_errors', array( __CLASS__, 'refuse_other_passwords' ), PHP_INT_MAX, 3 );
@@ -85,7 +89,8 @@ class WPVibe_App_Password_Policy {
 	// The account may hold other application passwords; only the WPVibe one gets through the site owner's block.
 	public static function refuse_other_passwords( $error, $user, $item ) {
 		if ( self::$opened && ! self::$forced && ! self::is_wpvibe_password( $item ) && $error instanceof WP_Error ) {
-			$error->add( 'wpvibe_app_password_not_wpvibe', __( 'Application passwords are turned off on this site except for WPVibe, and this is not a WPVibe password.', 'vibe-ai' ) );
+			// Not translated: this can run before translations may load, and with _locale=user would look up this same user again.
+			$error->add( 'wpvibe_app_password_not_wpvibe', 'Application passwords are turned off on this site except for WPVibe, and this is not a WPVibe password.' );
 		}
 		return $error;
 	}

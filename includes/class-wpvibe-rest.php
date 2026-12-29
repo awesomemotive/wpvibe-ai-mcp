@@ -2020,13 +2020,15 @@ class WPVibe_REST {
 				WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) )
 			);
 		}
-		if ( $can_unfiltered_upload ) {
+		$detected_mime = strtolower( trim( (string) $detected_mime ) );
+		// Core allows .htm for anyone with unfiltered_html, which would save a share or login page as an attachment (#2348).
+		$is_web_page = in_array( $detected_mime, array( 'text/html', 'application/xhtml+xml' ), true );
+		if ( $can_unfiltered_upload && ! $is_web_page ) {
 			return null;
 		}
-		$check = wp_check_filetype_and_ext( $tmp, $filename );
+		$check = $is_web_page ? array() : wp_check_filetype_and_ext( $tmp, $filename );
 		if ( empty( $check['type'] ) || empty( $check['ext'] ) ) {
-			$ext           = strtolower( (string) pathinfo( $filename, PATHINFO_EXTENSION ) );
-			$detected_mime = strtolower( trim( (string) $detected_mime ) );
+			$ext = strtolower( (string) pathinfo( $filename, PATHINFO_EXTENSION ) );
 			// The filename's extension comes from the URL, not the bytes; an HTML error or login page saved as .jpg is not a site policy problem.
 			if ( '' !== $detected_mime && 0 !== strpos( $detected_mime, 'image/' ) ) {
 				return new WP_Error(

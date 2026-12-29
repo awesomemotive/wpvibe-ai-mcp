@@ -54,7 +54,10 @@ class WPVibe_File_Ops {
 		// Only an absent root theme.css means "no compilation needed".
 		if ( file_exists( $css_path ) || is_link( $css_path ) ) {
 			$bytes = 0;
-			$css = $this->read_compile_source( 'theme.css', $dir, $bytes );
+			$total = is_file( $css_path ) ? (int) filesize( $css_path ) : 0;
+			$sizes = array( 'theme.css' => $total );
+			$too_big = $total > self::COMPILE_MAX_FILE_BYTES;
+			$css = $too_big ? '' : $this->read_compile_source( 'theme.css', $dir, $bytes );
 			if ( is_wp_error( $css ) ) {
 				return $css;
 			}
@@ -77,14 +80,23 @@ class WPVibe_File_Ops {
 					if ( $item->isDir() || ! preg_match( '/\.(php|html|js)$/D', $relative ) || substr( $relative, -7 ) === '.min.js' ) {
 						continue;
 					}
+					$sizes[ $relative ] = $item->getSize();
+					$total += $sizes[ $relative ];
+					$too_big = $too_big || $sizes[ $relative ] > self::COMPILE_MAX_FILE_BYTES || $total > self::COMPILE_MAX_BYTES;
+					if ( $too_big ) {
+						continue; // Refused below; the rest are only sized, so the error can give the total and the largest files.
+					}
 					$content = $this->read_compile_source( $relative, $dir, $bytes );
 					if ( is_wp_error( $content ) ) {
 						return $content;
 					}
 					$data['files'][ $relative ] = $content;
 				}
-			} catch ( UnexpectedValueException $e ) {
+			} catch ( RuntimeException $e ) { // UnexpectedValueException from the walk, RuntimeException from getSize().
 				return $this->compile_source_error( 'Could not traverse all draft source files. Check the theme directory permissions.' );
+			}
+			if ( $too_big ) {
+				return $this->compile_size_error( $sizes );
 			}
 		}
 		if ( microtime( true ) > $deadline || $theme !== get_option( 'wpvibe_draft_theme' ) ) {
@@ -120,6 +132,32 @@ class WPVibe_File_Ops {
 
 	private function compile_source_error( $message ) {
 		return new WP_Error( 'compile_sources_failed', $message, WPVibe_Error_Contract::data( 'filesystem', false, array( 'status' => 400 ) ) );
+	}
+
+	/** Says which limit the draft is over, by how much, and which files to look at. */
+	private function compile_size_error( $sizes ) {
+		$kb = function ( $bytes ) {
+			return number_format( ceil( $bytes / 1024 ) ) . ' KB';
+		};
+		$names = function ( $files ) use ( $kb ) {
+			$listed = array();
+			foreach ( array_slice( $files, 0, 5, true ) as $path => $bytes ) {
+				$listed[] = $path . ' (' . $kb( $bytes ) . ')';
+			}
+			return implode( ', ', $listed ) . ( count( $files ) > 5 ? ', and more' : '' );
+		};
+		arsort( $sizes );
+		$message = 'The draft is too big to publish.';
+		if ( array_sum( $sizes ) > self::COMPILE_MAX_BYTES ) {
+			$message .= ' Its theme.css, .php, .html and .js files add up to ' . $kb( array_sum( $sizes ) ) . ', over the ' . $kb( self::COMPILE_MAX_BYTES ) . ' limit. Largest: ' . $names( $sizes ) . '.';
+		}
+		$over = array_filter( $sizes, function ( $bytes ) {
+			return $bytes > self::COMPILE_MAX_FILE_BYTES;
+		} );
+		if ( $over ) {
+			$message .= ' Over the ' . $kb( self::COMPILE_MAX_FILE_BYTES ) . ' limit for one file: ' . $names( $over ) . '.';
+		}
+		return $this->compile_source_error( $message . ' Make the large files smaller, then publish again. Files ending in .min.js are not counted, but their Tailwind classes are not compiled either, so that name suits only third-party libraries.' );
 	}
 
 	/** Bounded reads also reject non-regular files (e.g. named pipes). */

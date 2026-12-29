@@ -235,6 +235,18 @@ class WPVibe_Beaver {
 			return $code_post;
 		}
 
+		// post_type says what the caller thinks the id is. A revision's is an undo copy (undo_revision_id): saved over, the page
+		// could no longer be put back, and the page itself would not change (#2339).
+		$target = $id ? get_post( $id ) : null;
+		if ( $target && 'revision' === $target->post_type ) {
+			return new WP_Error( 'invalid_input', sprintf(
+				/* translators: 1: revision ID, 2: post ID */
+				__( 'Post #%1$d is a revision of post #%2$d, a saved copy of it, so nothing was saved. To change the page, send its own ID, %2$d. An undo copy (undo_revision_id) is put back with POST /wpvibe/v1/beaver/restore-revision.', 'vibe-ai' ),
+				$id,
+				$target->post_parent
+			), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) ) );
+		}
+
 		// BB only renders layouts for post types enabled in its settings; writing to
 		// a disabled type "succeeds" but renders a blank page. Fail loudly instead.
 		$enabled = FLBuilderModel::get_post_types();

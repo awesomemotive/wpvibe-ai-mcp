@@ -4,7 +4,7 @@ Tags: mcp, claude, chatgpt, ai-assistant, mcp-server
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.26.0
+Stable tag: 1.27.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -61,7 +61,7 @@ WPVibe's settings commands (reading an option or transient, and searching or edi
 
 = Live reload =
 
-While your AI works, wp-admin shows a notice for each change with a link to it, and your signed-in front-end tab reloads to show it. Each user can turn this off on the WPVibe page or on their profile.
+While your AI works, an open page reloads when it changes, and a change to another page shows a notice with a link. Each user can turn this off on the WPVibe page or on their profile.
 
 = Third-Party Services =
 
@@ -187,6 +187,20 @@ Yes. Connected sites are unlimited on every plan, including the free plan. Conne
 No. You ask in plain words and your AI does the work, including writing theme code.
 
 == Changelog ==
+
+= 1.27.0 =
+* Feature: An administrator can remove a person's name, email address or username from the Approval Log, for a privacy request, with a form on the Approval Log page in wp-admin. The text is replaced with [removed] in every entry, a longer name or address that contains it is left alone, every entry stays, and the log records who did it and how many entries changed. It can't be undone, and your AI can't do it.
+* Fix: Live reload no longer moves a page you're reading to another page your AI edited. The tab stays where it is and shows a notice with a link. The page you have open still reloads when it changes.
+* Fix: With "Ask before changing published content" on, an Elementor edit your AI stages on a published page is no longer reported as refused after it was saved.
+* Fix: With "Ask before changing published content" on, changing the categories or tags of a published post that has an embed, such as a video, is no longer reported as refused after it was saved.
+* Fix: With "Ask before changing published content" on, staging an edit no longer fails because WordPress trims the post's old revisions. A published post keeps them until its next save outside WPVibe. This needs WordPress 6.2 or later.
+* Fix: An Elementor animation staged while "Ask before changing published content" was on now shows to visitors once the page is published with the setting off.
+* Fix: A Beaver Builder save sent to the ID of a page's undo copy is refused, so the copy isn't overwritten and the page can still be put back.
+* Fix: Creating a theme no longer deletes the live site's Customizer settings, such as the logo and menus, when the active theme is an old draft with the same folder name.
+* Fix: Adding a file to the media library from a URL that answers with a web page, such as a login or share page, is refused instead of saving that page as a file.
+* Fix: When a draft theme is too big to publish, the error gives its total size, the limit and the largest files, instead of naming one file that may be small.
+* Fix: A database read your AI gets wrong, such as a guessed column name, no longer adds an error to your site's PHP error log. Your AI still gets the error.
+* Fix: "Allow for WPVibe" now also works when another plugin, such as WPCode, looks up the user early, so plugins like Site Kit see who is signed in while Wordfence blocks Application Passwords.
 
 = 1.26.0 =
 * Feature: The "Ask before changing published content" setting on the WPVibe page in wp-admin. While it's on, WPVibe can't change a published post, page or product (its content, title, status, date, slug, parent, order, author, custom fields, moving it to the trash or deleting it): it stops and says the setting is on. That covers custom fields that Meta Box, JetEngine or Pods keep in their own tables, SeedProd page saves, deleting a published post's featured image or its revisions, deleting a user who wrote published posts, and long-running commands WPVibe hands off to run in the background. A database query that writes to the posts tables or a code snippet table, search and replace, and code snippets ask for your approval each time, even with "Dangerously bypass approvals" on. Not covered yet, as the setting says: categories, tags and other terms; synced patterns, templates and menus; page builder library items; the media library; sticky posts; and activating a plugin or switching the theme. Changes other plugins make on their own, such as WooCommerce stock after an order, go through as before. Drafts and new posts are not affected. It's off until a site administrator turns it on.
@@ -324,21 +338,6 @@ No. You ask in plain words and your AI does the work, including writing theme co
 * Fix: When your AI adds an image from a URL that WordPress downloads with its transfer framing still in the file, WPVibe now refuses it and says to use a direct link to the image, instead of adding a broken image to your Media Library.
 * Fix: When your AI searches a page's Elementor data or other stored settings for text with accented or non-English letters, it now finds it, and it is told when the field it searched does not exist.
 * Hardening: When your AI reads a file on your site, WPVibe now also hides Google and Gemini API keys, and keys passed in a link's key= parameter.
-
-= 1.22.1 =
-* Fix: When someone else has an Elementor page open in WordPress, your AI's save now waits instead of overwriting their unsaved changes. Your AI is told who is editing the page and to try again once they have saved or left the editor.
-* Fix: When a plugin install or update fails, your AI now sees which file failed, WordPress's error code and the upgrader's log, not only "Could not copy file.". On hosts such as WP Engine that refuse PHP file writes outside wp-admin, it asks you to update in wp-admin instead of retrying.
-* Hardening: The upgrader log your AI sees after a failed install or update now keeps only the site name of a download link, which for a premium plugin can carry its license key, and shows file paths inside WordPress instead of the server's full path.
-
-= 1.22.0 =
-* Feature: Your AI can now make several changes to one post, setting or field in a single edit, saved together as one revision. If any change does not match, nothing is saved and your AI is told which one failed.
-* Feature: Elementor's own AI abilities (Elementor 4.3 and later) now work through WPVibe even when Elementor's MCP setting is off. The setting stays as you left it for everything else, including Elementor's own MCP connection.
-* Feature: Before saving an Elementor page, WPVibe now checks every element with Elementor's own rules: unique ids, widgets that are installed and active, and Elementor 4 settings in the right shape. A page with problems is not saved, and your AI is told which element to fix. Your AI can also check a page without saving it.
-* Feature: WPVibe now keeps your site's last few PHP fatal errors for 7 days, with the plugin or theme that caused them, so WPVibe can tell why a site fails even when it cannot sign in. It keeps PHP's own error text, file names inside WordPress, memory use and your WordPress, PHP and active plugin versions: no stack traces, values or request data. The connection check on the WPVibe page shows the latest one.
-* Fix: WPVibe connects again on sites running WP 2FA 4.3.0, which blocked Application Password logins for every user with two-factor set up. Only WPVibe's own password, on a WPVibe request over HTTPS, gets through. WP 2FA's lockout and every other password stay as they were.
-* Fix: When WPVibe's draft theme record holds a value no draft action accepts, such as "none", every draft action used to fail. Deleting the draft now clears that record, and only when nothing exists at that path, so no files are deleted.
-* Security: Theme delete and update, and their approval preview, now refuse a theme name that is a path (a slash, a backslash, "." or ".."). Until now an approved theme delete given such a path could remove a folder outside your themes folder.
-* Hardening: A search-replace that runs without an approval showing that exact change, such as a fleet run, now leaves out tables that hold code or keys (Code Snippets, Header Footer Code Manager, Wow Coder, WPVibe's own records and WooCommerce API keys), and never changes a post's type or a term's taxonomy. A search-replace you approved still covers them.
 
 = Older versions =
 WP.org caps the changelog at 5,000 words. For the full release history back to 1.0.0, see https://wpvibe.ai/changelog/

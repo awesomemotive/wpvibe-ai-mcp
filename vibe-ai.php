@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Vibe AI – MCP Server for WordPress, works with Claude, ChatGPT & other AI MCP agents
  * Description: Connect any AI assistant to your WordPress site. Manage content, edit themes, and automate site tasks with Claude, ChatGPT, Cursor & more via MCP.
- * Version: 1.26.0
+ * Version: 1.27.0
  * Author: SeedProd
  * Author URI: https://wpvibe.ai
  * License: GPL-2.0-or-later
@@ -14,7 +14,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'WPVIBE_VERSION', '1.26.0' );
+define( 'WPVIBE_VERSION', '1.27.0' );
 define( 'WPVIBE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
@@ -57,6 +57,7 @@ require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-ping.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-review-notice.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-uninstall-notice.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-audit-log.php';
+require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-audit-log-erase.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-op-receipts.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-op-proof.php';
 require_once WPVIBE_PLUGIN_DIR . 'includes/class-wpvibe-approval-bypass.php';
@@ -149,6 +150,9 @@ WPVibe_Authorize_Notice::register();
 // Registered at file scope so it precedes the first determine_current_user run.
 add_filter( 'application_password_is_api_request', array( 'WPVibe_REST', 'application_password_is_api_request' ) );
 add_filter( 'application_password_is_api_request', array( 'WPVibe_Error_Contract', 'record_api_request' ), PHP_INT_MAX );
+
+// File scope: WPCode asks for the user early on plugins_loaded, which fixes it for the request. wpvibe_init runs this again.
+WPVibe_App_Password_Policy::init();
 
 // File scope: WP 2FA calls current_user_can() on plugins_loaded, which authenticates the request (#1431).
 add_action( 'wp_authenticate_application_password_errors', array( 'WPVibe_App_Password_Policy', 'note_wpvibe_password' ), 5, 3 );

@@ -25,6 +25,7 @@ class WPVibe_Admin {
 		add_action( 'admin_post_wpvibe_white_label', array( $this, 'handle_white_label_save' ) );
 		add_action( 'admin_post_wpvibe_app_passwords', array( $this, 'handle_app_password_policy' ) );
 		add_action( 'admin_post_wpvibe_wp2fa_exception', array( $this, 'handle_wp2fa_exception' ) );
+		add_action( 'admin_post_' . WPVibe_Audit_Log_Erase::ACTION, array( 'WPVibe_Audit_Log_Erase', 'handle_save' ) );
 		register_activation_hook( WPVIBE_PLUGIN_DIR . 'vibe-ai.php', array( $this, 'on_activate' ) );
 	}
 
@@ -543,7 +544,7 @@ class WPVibe_Admin {
 	 * Render the Approval Log page.
 	 *
 	 * Lists every destructive operation WPVibe has actually executed on this
-	 * site (post-approval). Append-only by design — there's no delete/edit UI.
+	 * site (post-approval). Append-only by design: the one edit is removing a person's details.
 	 * Drill-down shows the dry-run preview the user saw before approving, plus
 	 * the post-execution result summary.
 	 */
@@ -575,8 +576,9 @@ class WPVibe_Admin {
 		<div class="wrap">
 			<h1><?php esc_html_e( 'Approval Log', 'vibe-ai' ); ?></h1>
 			<p class="description">
-				<?php esc_html_e( 'Every destructive operation WPVibe has run on this site, whether you approved it or it ran with approvals bypassed, plus every time bypass was turned on or off. Append-only: entries cannot be changed or deleted from the dashboard.', 'vibe-ai' ); ?>
+				<?php esc_html_e( 'Every destructive operation WPVibe has run on this site, whether you approved it or it ran with approvals bypassed, plus every time bypass was turned on or off. Append-only: entries cannot be deleted from the dashboard, and the only change possible is removing a person\'s details with the form below.', 'vibe-ai' ); ?>
 			</p>
+			<?php echo WPVibe_Audit_Log_Erase::notice_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in notice_html(). ?>
 
 			<?php if ( ! $ready ) : ?>
 				<div class="notice notice-warning" style="margin-top:1em;">
@@ -639,6 +641,9 @@ class WPVibe_Admin {
 						</div>
 					</div>
 				<?php endif; ?>
+			<?php endif; ?>
+			<?php if ( $ready ) : ?>
+				<?php echo WPVibe_Audit_Log_Erase::form_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped piecewise in form_html(). ?>
 			<?php endif; ?>
 		</div>
 		<?php

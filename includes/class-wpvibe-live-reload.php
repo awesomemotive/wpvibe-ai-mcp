@@ -117,7 +117,7 @@ class WPVibe_Live_Reload {
 			<strong><?php esc_html_e( 'Live reload', 'vibe-ai' ); ?></strong>
 			<p><?php echo $off
 				? esc_html__( 'Off for you: your browser stays on the page you are viewing while your AI edits the site. Reload the page yourself to see a change.', 'vibe-ai' )
-				: esc_html__( 'While your AI edits this site, your signed-in browser follows along: the front end opens each post it changes, and wp-admin shows a notice. Turn it off if the jumping gets in your way. This is just for you.', 'vibe-ai' ); ?></p>
+				: esc_html__( 'While your AI edits this site, the page you have open may reload to show a change. When your AI edits another page, you usually get a notice with a link instead. Turn it off if that gets in your way. This is just for you.', 'vibe-ai' ); ?></p>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION ); ?>" />
 				<?php wp_nonce_field( self::ACTION ); ?>
@@ -204,11 +204,15 @@ class WPVibe_Live_Reload {
 			true // Load in footer.
 		);
 
-		// Detect current post ID for same-post auto-refresh in admin.
-		$post_id = 0;
+		// Detect current post ID for same-post auto-refresh.
+		$post_id  = 0;
+		$post_url = '';
 		if ( is_admin() ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Reading URL param, not processing form.
 			$post_id = isset( $_GET['post'] ) ? absint( $_GET['post'] ) : 0;
+		} elseif ( is_singular() ) {
+			$post_id  = get_queried_object_id();
+			$post_url = esc_url_raw( get_permalink( $post_id ) );
 		}
 
 		wp_localize_script( 'wpvibe-live-reload', 'wpvibeLiveReload', array(
@@ -216,6 +220,7 @@ class WPVibe_Live_Reload {
 			'nonce'    => wp_create_nonce( 'wp_rest' ),
 			'isAdmin'  => is_admin() ? '1' : '',
 			'postId'   => (string) $post_id,
+			'postUrl'  => $post_url,
 			'userId'   => (string) get_current_user_id(),
 		) );
 	}

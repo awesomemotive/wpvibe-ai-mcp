@@ -171,8 +171,11 @@ class WPVibe_Draft_Lock {
 		// A new draft starts with no record of the live theme's files; create_draft_theme writes its own (#1732).
 		delete_option( 'wpvibe_draft_source_files' );
 		// Nor with theme mods: draft slugs are reused, and an earlier draft that was once active left its own, which
-		// publish would carry to the source as this draft's (#2311).
-		delete_option( 'theme_mods_' . $draft );
+		// publish would carry to the source as this draft's (#2311). The active theme's are the live site's settings, so they
+		// stay even when its folder is gone (#2340); MySQL matches option names in any letter case.
+		if ( 0 !== strcasecmp( $draft, (string) get_option( 'stylesheet' ) ) ) {
+			delete_option( 'theme_mods_' . $draft );
+		}
 		update_option( 'wpvibe_draft_source', $source );
 		if ( get_option( 'wpvibe_draft_source' ) !== $source ) {
 			return self::record_write_failed();

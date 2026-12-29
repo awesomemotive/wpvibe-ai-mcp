@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.27.0] - 2026-12-29
+
+- Feature: An administrator can remove a person's name, email address or username from the Approval Log, for a privacy request, with a form on the Approval Log page in wp-admin. The text is replaced with [removed] in every entry, a longer name or address that contains it is left alone, every entry stays, and the log records who did it and how many entries changed. It can't be undone, and your AI can't do it.
+- Fix: Live reload no longer moves a page you're reading to another page your AI edited. The tab stays where it is and shows a notice with a link. The page you have open still reloads when it changes.
+- Fix: With "Ask before changing published content" on, an Elementor edit your AI stages on a published page is no longer reported as refused after it was saved.
+- Fix: With "Ask before changing published content" on, changing the categories or tags of a published post that has an embed, such as a video, is no longer reported as refused after it was saved.
+- Fix: With "Ask before changing published content" on, staging an edit no longer fails because WordPress trims the post's old revisions. A published post keeps them until its next save outside WPVibe. This needs WordPress 6.2 or later.
+- Fix: An Elementor animation staged while "Ask before changing published content" was on now shows to visitors once the page is published with the setting off.
+- Fix: A Beaver Builder save sent to the ID of a page's undo copy is refused, so the copy isn't overwritten and the page can still be put back.
+- Fix: Creating a theme no longer deletes the live site's Customizer settings, such as the logo and menus, when the active theme is an old draft with the same folder name.
+- Fix: Adding a file to the media library from a URL that answers with a web page, such as a login or share page, is refused instead of saving that page as a file.
+- Fix: When a draft theme is too big to publish, the error gives its total size, the limit and the largest files, instead of naming one file that may be small.
+- Fix: A database read your AI gets wrong, such as a guessed column name, no longer adds an error to your site's PHP error log. Your AI still gets the error.
+- Fix: "Allow for WPVibe" now also works when another plugin, such as WPCode, looks up the user early, so plugins like Site Kit see who is signed in while Wordfence blocks Application Passwords.
+
 ## [1.26.0] - 2026-12-28
 
 - Feature: The "Ask before changing published content" setting on the WPVibe page in wp-admin. While it's on, WPVibe can't change a published post, page or product (its content, title, status, date, slug, parent, order, author, custom fields, moving it to the trash or deleting it): it stops and says the setting is on. That covers custom fields that Meta Box, JetEngine or Pods keep in their own tables, SeedProd page saves, deleting a published post's featured image or its revisions, deleting a user who wrote published posts, and long-running commands WPVibe hands off to run in the background. A database query that writes to the posts tables or a code snippet table, search and replace, and code snippets ask for your approval each time, even with "Dangerously bypass approvals" on. Not covered yet, as the setting says: categories, tags and other terms; synced patterns, templates and menus; page builder library items; the media library; sticky posts; and activating a plugin or switching the theme. Changes other plugins make on their own, such as WooCommerce stock after an order, go through as before. Drafts and new posts are not affected. It's off until a site administrator turns it on.
