@@ -62,7 +62,7 @@ class WPVibe_Standing_Approvals {
 			'users'                         => array( __( 'User, role and capability changes', 'vibe-ai' ), $people ),
 			'user delete'                   => array( __( 'User deletions', 'vibe-ai' ), $delete ),
 			'rest_user_delete'              => array( __( 'User deletions through the REST API', 'vibe-ai' ), $delete ),
-			'settings'                      => array( __( 'Settings and application password changes', 'vibe-ai' ), __( 'The AI can change site settings and create application passwords, which are logins to this site, with no click from you.', 'vibe-ai' ) ),
+			'settings'                      => array( __( 'Changes to the WordPress address and admin email', 'vibe-ai' ), __( 'With no click from you, the AI can change the WordPress address (a wrong one can lock everyone out) and the admin email that gets this site\'s notices. It can also let anyone register and set the role new users get, if another plugin opens those settings to the REST API.', 'vibe-ai' ) ),
 		);
 	}
 

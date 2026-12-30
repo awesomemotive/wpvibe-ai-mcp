@@ -100,12 +100,12 @@ class WPVibe_App_Password_Policy {
 	 * #1431) unless two_factor_user_api_login_enable says yes. Before its check (priority 10) this notes whether the
 	 * password being checked is WPVibe's, on a WPVibe request over HTTPS; allow_wp2fa_api_login() then says yes for
 	 * that user only. Nothing is removed: WP 2FA's lockout, other passwords and other plugins' refusals stand.
+	 * WP 2FA 4.4.0 dropped that filter and allows these logins unless its own policy blocks them (#2412).
 	 */
 	public static function note_wpvibe_password( $error, $user, $item ) {
 		$user_id                  = is_object( $user ) && isset( $user->ID ) ? (int) $user->ID : (int) $user;
 		self::$wp2fa_wpvibe_user = ( is_ssl() && self::wpvibe_request() && is_array( $item ) && self::is_wpvibe_password( $item ) ) ? $user_id : 0;
-		if ( $error instanceof WP_Error && ! $error->has_errors() && self::wp2fa_check_pending( $user_id )
-			&& ! apply_filters( 'two_factor_user_api_login_enable', false, $user_id ) ) {
+		if ( $error instanceof WP_Error && ! $error->has_errors() && self::wp2fa_check_pending( $user_id ) && self::wp2fa_refuses( $user_id ) ) {
 			// Not translated: with _locale=user, translating here would look up this same user again.
 			$error->add( 'invalid_application_credentials', 'Error: API login for user disabled.' );
 		}
@@ -120,10 +120,28 @@ class WPVibe_App_Password_Policy {
 		if ( ! $user_id || ! get_user_meta( $user_id, 'wp_2fa_enabled_methods', true ) ) {
 			return false;
 		}
-		if ( has_action( 'wp_authenticate_application_password_errors', array( 'WP2FA\\Authenticator\\Login', 'check_application_password_errors' ) ) ) {
+		// 4.3's check, then 4.4's.
+		if ( has_action( 'wp_authenticate_application_password_errors', array( 'WP2FA\\Authenticator\\Login', 'check_application_password_errors' ) )
+			|| has_action( 'wp_authenticate_application_password_errors', array( 'WP2FA\\Authenticator\\Application_Passwords', 'check_application_password' ) ) ) {
 			return false;
 		}
-		return version_compare( self::wp2fa_version(), '4.3.0', '>=' );
+		return true;
+	}
+
+	/** What WP 2FA's own check would answer for a user with 2FA set up. */
+	private static function wp2fa_refuses( $user_id ) {
+		$version = self::wp2fa_version();
+		if ( version_compare( $version, '4.4.0', '<' ) ) {
+			return version_compare( $version, '4.3.0', '>=' ) && ! apply_filters( 'two_factor_user_api_login_enable', false, $user_id );
+		}
+		// The free edition ignores a policy left over from Premium.
+		if ( 'wp-2fa/wp-2fa.php' === self::wp2fa_file() ) {
+			return false;
+		}
+		// Read from the stored settings: WP 2FA itself loads them during plugins_loaded.
+		$settings = get_site_option( 'wp_2fa_settings' );
+		$policy   = is_array( $settings ) && isset( $settings['application_passwords'] ) ? $settings['application_passwords'] : '';
+		return in_array( $policy, array( 'block-with-2fa', 'block-all' ), true );
 	}
 
 	/** WP 2FA's version, from its plugin header when a lookup runs before its file has loaded. */
@@ -131,10 +149,19 @@ class WPVibe_App_Password_Policy {
 		if ( defined( 'WP_2FA_VERSION' ) ) {
 			return WP_2FA_VERSION;
 		}
+		$file = self::wp2fa_file();
+		return '' === $file ? '' : (string) get_file_data( WP_PLUGIN_DIR . '/' . $file, array( 'Version' => 'Version' ) )['Version'];
+	}
+
+	/** WP 2FA's main file, relative to the plugins folder; its folder tells the free edition from Premium. */
+	private static function wp2fa_file() {
+		if ( defined( 'WP_2FA_BASE' ) ) {
+			return WP_2FA_BASE;
+		}
 		$active = array_merge( (array) get_option( 'active_plugins', array() ), array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) );
 		foreach ( $active as $plugin ) {
 			if ( 'wp-2fa.php' === basename( $plugin ) ) {
-				return (string) get_file_data( WP_PLUGIN_DIR . '/' . $plugin, array( 'Version' => 'Version' ) )['Version'];
+				return $plugin;
 			}
 		}
 		return '';
@@ -149,9 +176,9 @@ class WPVibe_App_Password_Policy {
 			&& doing_action( 'wp_authenticate_application_password_errors' ) );
 	}
 
-	/** Whether this site runs a WP 2FA that blocks API logins (4.3.0 on), so allow_wp2fa_api_login() matters. */
+	/** Whether this site runs a WP 2FA that blocks API logins and asks allow_wp2fa_api_login() about it: 4.3 only. */
 	public static function wp2fa_blocks_api_logins() {
-		return defined( 'WP_2FA_VERSION' ) && version_compare( WP_2FA_VERSION, '4.3.0', '>=' );
+		return defined( 'WP_2FA_VERSION' ) && version_compare( WP_2FA_VERSION, '4.3.0', '>=' ) && version_compare( WP_2FA_VERSION, '4.4.0', '<' );
 	}
 
 	/** What the WPVibe page tells the site owner about that exception. */

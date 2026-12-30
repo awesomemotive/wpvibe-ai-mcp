@@ -83,6 +83,15 @@ class WPVibe_Beaver {
 			),
 		) );
 
+		register_rest_route( $ns, '/beaver/get-page', array(
+			'methods'             => 'GET',
+			'callback'            => array( $this, 'get_page' ),
+			'permission_callback' => array( $this, 'can_read_page' ),
+			'args'                => array(
+				'id' => array( 'type' => 'integer', 'required' => true, 'sanitize_callback' => 'absint' ),
+			),
+		) );
+
 		register_rest_route( $ns, '/beaver/modules', array(
 			'methods'             => 'GET',
 			'callback'            => array( $this, 'list_modules' ),
@@ -154,6 +163,17 @@ class WPVibe_Beaver {
 		$id   = (int) $request->get_param( 'id' );
 		$post = $id ? get_post( $id ) : null;
 		return $post ? $this->check_post_caps( $post->post_type, 'update', $id, $post->post_status ) : self::post_not_found( $id );
+	}
+
+	/** get-page reads one post's layout: edit_post on it. */
+	public function can_read_page( $request ) {
+		$base = $this->can_edit_posts();
+		if ( true !== $base ) {
+			return $base;
+		}
+		$id   = (int) $request->get_param( 'id' );
+		$post = $id ? get_post( $id ) : null;
+		return $post ? $this->check_post_caps( $post->post_type, 'update', $id ) : self::post_not_found( $id );
 	}
 
 	private static function post_not_found( $id ) {
@@ -265,6 +285,11 @@ class WPVibe_Beaver {
 			return $caps;
 		}
 
+		// get-page masks secret settings; a mask sent back would be stored over the secret (#2399).
+		if ( WPVibe_CLI::holds_secret_mask( $data ) ) {
+			return new WP_Error( 'secret_masked', __( 'Nothing was saved: `data` contains "[wpvibe-masked: ...]", the placeholder WPVibe shows in place of a password, API key or token, and saving it would replace the real value. Use POST /wpvibe/v1/beaver/merge-page and leave that setting out: it keeps the stored value. If the secret is inside a list or group you need to change, the user changes that setting in the Beaver Builder editor.', 'vibe-ai' ), WPVibe_Error_Contract::data( 'security_gate', false, array( 'status' => 403 ) ) );
+		}
+
 		// Security gate: replicate BB's own save_settings() kses behavior. Users
 		// without unfiltered_html get every node's settings verified; a save that
 		// would introduce unsafe HTML is rejected rather than sanitized silently,
@@ -286,7 +311,8 @@ class WPVibe_Beaver {
 		// compound fields inside settings (typography, border, radius, repeaters)
 		// must stay associative arrays or BB's CSS generator fatals on
 		// "Cannot use object of type stdClass as array". So: decode fully
-		// associative, then objectify exactly the two levels BB expects.
+		// associative, then objectify exactly the two levels BB expects
+		// (component_objects adds a global component's).
 		$json  = wp_json_encode( $data );
 		$draft = json_decode( $json, true );
 		if ( ! is_array( $draft ) || JSON_ERROR_NONE !== json_last_error() ) {
@@ -304,6 +330,12 @@ class WPVibe_Beaver {
 			$obj           = (object) $node;
 			$obj->settings = (object) ( is_array( $node['settings'] ?? null ) ? $node['settings'] : array() );
 			$draft[ $key ] = $obj;
+		}
+		// A merge can also carry a Themer layout's type, locations and settings (apply_theme_layout_meta), which are not a module's.
+		$themer  = null !== ( $request->get_param( 'theme_layout_type' ) ?? $request->get_param( 'theme_layout_locations' ) ?? $request->get_param( 'theme_layout_settings' ) );
+		$limited = $this->user_access_error( $merge && ! $themer ? (int) $id : 0, $draft, $delete );
+		if ( $limited ) {
+			return $limited;
 		}
 		$warnings = array();
 
@@ -334,6 +366,7 @@ class WPVibe_Beaver {
 
 		// Before the title change below, so the copy is the page as it was.
 		$undo_id    = $id ? $this->snapshot_layout( get_post( $id ), $warnings ) : null;
+		$before     = $id ? self::page_state( $id ) : null;
 		$created_id = 0;
 		if ( ! $id ) {
 			$id = wp_insert_post( array(
@@ -350,7 +383,7 @@ class WPVibe_Beaver {
 			wp_update_post( WPVibe_Content_Ops::keep_page_template( array( 'ID' => $id, 'post_title' => $request->get_param( 'title' ) ) ) );
 		}
 
-		$result = $this->write_layout( $id, $draft, $status, $created_id, $warnings );
+		$result = $this->write_layout( $id, $draft, $status, $created_id, $before );
 		if ( is_wp_error( $result ) ) {
 			return self::with_undo_id( $result, $undo_id );
 		}
@@ -452,6 +485,10 @@ class WPVibe_Beaver {
 		if ( is_wp_error( $caps ) ) {
 			return $caps;
 		}
+		$limited = $this->user_access_error();
+		if ( $limited ) {
+			return $limited;
+		}
 		$revision = get_post( $revision_id );
 		// An autosave is the editor's unsaved draft, not a version of the page.
 		if ( ! $revision || 'revision' !== $revision->post_type || (int) $revision->post_parent !== (int) $id || wp_is_post_autosave( $revision ) ) {
@@ -489,7 +526,7 @@ class WPVibe_Beaver {
 			}
 		}
 		$undo_id = $this->snapshot_layout( $post, $warnings );
-		$result  = $this->write_layout( $id, $draft, $post->post_status, 0, $warnings );
+		$result  = $this->write_layout( $id, $draft, $post->post_status, 0, self::page_state( $id ) );
 		if ( is_wp_error( $result ) ) {
 			return self::with_undo_id( $result, $undo_id );
 		}
@@ -499,6 +536,9 @@ class WPVibe_Beaver {
 		if ( $may_save_code ) {
 			foreach ( $rest as $key => $value ) {
 				if ( '' !== $value && array() !== $value ) {
+					if ( '_fl_builder_draft' === $key && is_array( $value ) ) {
+						self::layout_objects( $value );
+					}
 					WPVibe_Revision_Guard::put_meta( $id, $key, $value );
 				}
 			}
@@ -582,6 +622,10 @@ class WPVibe_Beaver {
 					$into->$key = $value;
 				}
 			}
+			if ( isset( $node->settings->dynamic_node_settings ) && ! $this->user_has_unfiltered_html() ) {
+				self::component_objects( $into );
+				self::keep_override_code( $into->settings, $node->settings );
+			}
 			foreach ( get_object_vars( $node->settings ) as $key => $value ) {
 				$into->settings->$key = $value;
 			}
@@ -597,11 +641,175 @@ class WPVibe_Beaver {
 	}
 
 	/**
-	 * The verified save composition. Wrapped so a fatal anywhere in BB's pipeline
-	 * cleans up a just-created orphan post instead of leaving a broken page.
+	 * A global component's settings that Beaver reads as objects, put back after JSON made them arrays (#2438): the
+	 * overrides a page keeps in dynamic_node_settings, with each entry of its `root` and `child`, and a component's own
+	 * dynamic_fields. The settings inside an entry stay arrays, as on a node, except the items of a list such as a button
+	 * group's buttons: Beaver rebuilds a node's own, but lays the overrides over them as stored. True when something changed.
 	 */
-	private function write_layout( $id, array $draft, $status, $created_id, array &$warnings ) {
+	private static function component_objects( $node ) {
+		$settings = $node->settings;
+		$changed  = false;
+		$inside   = null;
+		if ( is_array( $settings->dynamic_fields ?? null ) ) {
+			$settings->dynamic_fields = (object) $settings->dynamic_fields;
+			$changed                  = true;
+		}
+		$stored = $settings->dynamic_node_settings ?? null;
+		if ( ! is_array( $stored ) && ! is_object( $stored ) ) {
+			return $changed;
+		}
+		$dynamic = (object) (array) $stored;
+		foreach ( array( 'root', 'child' ) as $scope ) {
+			if ( ! is_array( $dynamic->$scope ?? null ) && ! is_object( $dynamic->$scope ?? null ) ) {
+				continue;
+			}
+			$entries = array();
+			foreach ( (array) $dynamic->$scope as $node_id => $entry ) {
+				if ( is_array( $entry ) || is_object( $entry ) ) {
+					$entry = (object) (array) $entry;
+					if ( array_filter( (array) $entry, 'is_array' ) ) {
+						if ( 'child' === $scope && null === $inside ) {
+							$inside = self::component_nodes( $node );
+						}
+						self::list_item_objects( 'root' === $scope ? $node : ( $inside[ $node_id ] ?? null ), $entry );
+					}
+				}
+				$entries[ $node_id ] = $entry;
+			}
+			$dynamic->$scope = (object) $entries;
+		}
+		// An array never equals an object, at any depth.
+		if ( $dynamic == $stored ) { // phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- compares objects by value.
+			return $changed;
+		}
+		$settings->dynamic_node_settings = $dynamic;
+		return true;
+	}
+
+	/** The nodes of a component's template, and of the components inside it: a child override is keyed by their ids. */
+	private static function component_nodes( $node ) {
+		$nodes = array();
+		$seen  = array();
+		$queue = array( $node );
+		while ( $queue ) {
+			$template = (int) FLBuilderModel::is_node_global( array_shift( $queue ) );
+			if ( ! $template || isset( $seen[ $template ] ) ) {
+				continue;
+			}
+			$seen[ $template ] = true;
+			foreach ( FLBuilderModel::get_layout_data( 'published', $template ) as $id => $inner ) {
+				if ( is_object( $inner ) ) {
+					$nodes[ $id ] = $inner;
+					$queue[]      = $inner;
+				}
+			}
+		}
+		return $nodes;
+	}
+
+	/** The nested forms among $node's fields, made objects in $entry as Beaver's merge_nested_form_defaults() does on a node. */
+	private static function list_item_objects( $node, $entry ) {
+		$type = is_object( $node ) ? ( $node->type ?? '' ) : '';
+		if ( 'module' === $type ) {
+			$module = FLBuilderModel::$modules[ (string) ( $node->settings->type ?? '' ) ] ?? null;
+			$fields = isset( $module->form ) ? FLBuilderModel::get_settings_form_fields( $module->form ) : array();
+		} elseif ( 'row' === $type || 'column' === $type ) {
+			$fields = FLBuilderModel::get_settings_form_fields( 'row' === $type ? 'row' : 'col', 'general' );
+		} else {
+			return;
+		}
+		// A query's custom field filters: Beaver declares them in its loop settings file, not in the module's form.
+		$fields += array( 'custom_field' => array( 'form' => 'custom_fields_form', 'multiple' => true ) );
+		foreach ( get_object_vars( $entry ) as $key => $value ) {
+			if ( ! is_array( $value ) || ! isset( $fields[ $key ]['form'] ) ) {
+				continue;
+			}
+			if ( empty( $fields[ $key ]['multiple'] ) ) {
+				$entry->$key = (object) $value;
+				continue;
+			}
+			foreach ( $value as $at => $item ) {
+				$value[ $at ] = is_array( $item ) ? (object) $item : $item;
+			}
+			$entry->$key = $value;
+		}
+	}
+
+	/**
+	 * strip_code_fields took the code out of the overrides an account that may not save code sent. They replace the stored
+	 * ones whole, so the code stored in the same entries is put in them: it stays, as a node's own does in a merge.
+	 */
+	private static function keep_override_code( $stored, $sent ) {
+		foreach ( array( 'root', 'child' ) as $scope ) {
+			foreach ( (array) ( $sent->dynamic_node_settings->$scope ?? null ) as $node_id => $entry ) {
+				$was = $stored->dynamic_node_settings->$scope->$node_id ?? null;
+				foreach ( array( 'bb_js_code', 'code', 'js', 'css' ) as $field ) {
+					if ( is_object( $entry ) && isset( $was->$field ) ) {
+						$entry->$field = $was->$field;
+					}
+				}
+			}
+		}
+	}
+
+	/** component_objects() on every node of a layout. */
+	private static function layout_objects( array $layout ) {
+		$changed = false;
+		foreach ( $layout as $node ) {
+			if ( is_object( $node ) && is_object( $node->settings ?? null ) && self::component_objects( $node ) ) {
+				$changed = true;
+			}
+		}
+		return $changed;
+	}
+
+	/** What a save changes on a post: its layout meta (null for a key it doesn't have) and these fields of its row. */
+	private static function page_state( $id ) {
+		$meta = array();
+		foreach ( array_merge( self::LAYOUT_KEYS, array( '_fl_builder_enabled' ) ) as $key ) {
+			$meta[ $key ] = metadata_exists( 'post', $id, $key ) ? get_post_meta( $id, $key, true ) : null;
+		}
+		$fields = array( 'post_title', 'post_content', 'post_status', 'post_name', 'post_date', 'post_date_gmt' );
+		return array( 'meta' => $meta, 'row' => array_intersect_key( get_object_vars( get_post( $id ) ), array_flip( $fields ) ) );
+	}
+
+	/** Puts a post back to its page_state() after a failed save. Whether it is now as it was. */
+	private static function put_page_back( $id, array $before ) {
+		global $wpdb;
 		try {
+			foreach ( $before['meta'] as $key => $value ) {
+				if ( null === $value ) {
+					delete_post_meta( $id, $key );
+				} else {
+					WPVibe_Revision_Guard::put_meta( $id, $key, $value );
+				}
+			}
+			// Directly: wp_update_post would run the old content through the connected account's kses filter.
+			$wpdb->update( $wpdb->posts, $before['row'], array( 'ID' => $id ) );
+			clean_post_cache( $id );
+			if ( is_callable( array( 'FLBuilderModel', 'delete_all_asset_cache' ) ) ) {
+				FLBuilderModel::delete_all_asset_cache( $id );
+			}
+			return self::page_state( $id ) == $before; // phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- the layout's objects are compared by value.
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+	}
+
+	/**
+	 * The verified save composition. Wrapped so a fatal anywhere in BB's pipeline
+	 * cleans up a just-created orphan post, or puts an existing page back, instead
+	 * of leaving a broken page: save_layout publishes before it renders the CSS.
+	 */
+	private function write_layout( $id, array $draft, $status, $created_id, $before ) {
+		try {
+			self::layout_objects( $draft );
+			// save_layout renders the stored layout before it replaces it, so one an earlier version published with arrays
+			// would stop every save and restore of the page.
+			$live = ! empty( $before['meta']['_fl_builder_data'] ) ? FLBuilderModel::get_layout_data( 'published', $id ) : array();
+			if ( self::layout_objects( $live ) ) {
+				FLBuilderModel::update_layout_data( $live, 'published', $id );
+			}
 			FLBuilderModel::update_layout_data( $draft, 'draft', $id );
 			FLBuilderModel::set_post_id( $id );
 			FLBuilderModel::save_layout( 'publish' === $status );
@@ -612,12 +820,17 @@ class WPVibe_Beaver {
 			if ( $created_id > 0 ) {
 				$this->created_id = 0;
 				wp_delete_post( $created_id, true );
+				$outcome = __( 'The partially created page was deleted; fix the data and retry.', 'vibe-ai' );
+			} elseif ( self::put_page_back( $id, $before ) ) {
+				$outcome = __( 'The page has its previous title, layout and content again.', 'vibe-ai' );
+			} else {
+				$outcome = __( 'The page may have changed and could not be put back in full: check it, and if this error carries an undo_revision_id, restore that with POST /wpvibe/v1/beaver/restore-revision.', 'vibe-ai' );
 			}
 			return new WP_Error( 'beaver_save_fatal', sprintf(
 				/* translators: 1: exception message 2: cleanup note */
 				__( 'Beaver Builder threw during save: %1$s. %2$s', 'vibe-ai' ),
 				$this->error_detail( $e ),
-				$created_id > 0 ? __( 'The partially created page was deleted; fix the data and retry.', 'vibe-ai' ) : __( 'The existing page kept its previous saved data.', 'vibe-ai' )
+				$outcome
 			), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 400 ) ) );
 		}
 	}
@@ -653,11 +866,15 @@ class WPVibe_Beaver {
 			if ( ! is_object( $node ) || ! isset( $node->settings ) || ! is_object( $node->settings ) ) {
 				continue;
 			}
-			$has_code = isset( $node->settings->bb_js_code ) || isset( $node->settings->code )
-				|| isset( $node->settings->js ) || isset( $node->settings->css );
-			if ( $has_code ) {
-				unset( $node->settings->bb_js_code, $node->settings->code, $node->settings->js, $node->settings->css );
-				$stripped[] = (string) $node_id;
+			// A component's overrides become the settings of the nodes inside it, so code in one runs too.
+			self::component_objects( $node );
+			$dynamic = $node->settings->dynamic_node_settings ?? null;
+			$holders = array_merge( array( $node->settings ), array_values( (array) ( $dynamic->root ?? null ) ), array_values( (array) ( $dynamic->child ?? null ) ) );
+			foreach ( array_filter( $holders, 'is_object' ) as $holder ) {
+				if ( isset( $holder->bb_js_code ) || isset( $holder->code ) || isset( $holder->js ) || isset( $holder->css ) ) {
+					unset( $holder->bb_js_code, $holder->code, $holder->js, $holder->css );
+					$stripped[] = (string) $node_id;
+				}
 			}
 		}
 		if ( $stripped ) {
@@ -826,6 +1043,63 @@ class WPVibe_Beaver {
 	}
 
 	// ------------------------------------------------------------------
+	// get-page
+	// ------------------------------------------------------------------
+
+	/** The saved layout merge-page edits, with secret module settings masked (#2399). */
+	public function get_page( WP_REST_Request $request ) {
+		$check = $this->fl_builder_check();
+		if ( is_wp_error( $check ) ) {
+			return $check;
+		}
+		$allowed = $this->can_read_page( $request );
+		if ( true !== $allowed ) {
+			return $allowed;
+		}
+		$id     = (int) $request->get_param( 'id' );
+		$layout = FLBuilderModel::get_layout_data( 'published', $id );
+		if ( empty( $layout ) || ! is_array( $layout ) ) {
+			// A live page first edited in Beaver and saved as a draft there has only a draft, which save-page would overwrite.
+			return new WP_Error( 'beaver_no_layout', sprintf(
+				$this->holds_layout( $id )
+					/* translators: %d: post ID */
+					? __( 'Post #%d has only an unpublished Beaver Builder draft, which this route does not read. Ask the user to publish it in the Beaver Builder editor first: beaver/save-page would replace that draft.', 'vibe-ai' )
+					/* translators: %d: post ID */
+					: __( 'Post #%d has no saved Beaver Builder layout. Build one with POST /wpvibe/v1/beaver/save-page.', 'vibe-ai' ),
+				$id
+			), WPVibe_Error_Contract::data( 'invalid_input', false, array( 'status' => 404 ) ) );
+		}
+
+		// Node by node: a generated node id can look like a secret's name, which would mask the whole node.
+		$data   = array();
+		$hidden = array();
+		foreach ( $layout as $node_id => $node ) {
+			$masked           = 0;
+			$data[ $node_id ] = WPVibe_CLI::mask_secrets( '', $node, $masked );
+			if ( $masked ) {
+				$hidden[] = (string) $node_id;
+			}
+		}
+		$warnings = array();
+		if ( $hidden ) {
+			$warnings[] = sprintf(
+				/* translators: %s: comma-separated node ids */
+				__( 'Secret settings are shown as "[wpvibe-masked: ...]" in these nodes: %s. Never send a masked value back: leave the setting out of merge-page, which keeps the stored value.', 'vibe-ai' ),
+				implode( ', ', $hidden )
+			);
+		}
+		$post = get_post( $id );
+		return rest_ensure_response( array(
+			'id'       => $id,
+			'title'    => $post->post_title,
+			'status'   => $post->post_status,
+			'data'     => (object) $data,
+			'edit_url' => admin_url( 'post.php?post=' . $id . '&action=edit' ),
+			'warnings' => $warnings,
+		) );
+	}
+
+	// ------------------------------------------------------------------
 	// Discovery
 	// ------------------------------------------------------------------
 
@@ -911,6 +1185,55 @@ class WPVibe_Beaver {
 				__( 'You do not have permission to publish %s.', 'vibe-ai' ),
 				$pt_obj->labels->name
 			), WPVibe_Error_Contract::data( 'capability_role', false, array( 'status' => 403 ) ) );
+		}
+		return true;
+	}
+
+	/**
+	 * Beaver's User Access settings (#2400), which Beaver checks in its editor and not in the save functions used here.
+	 * Without builder_access nothing is saved; without unrestricted_editing only a merge into page $merge_id that changes
+	 * the settings of modules already there. The cause is `not_supported`: with `capability_role` the Worker would suggest an Administrator login.
+	 *
+	 * @return WP_Error|null
+	 */
+	private function user_access_error( $merge_id = 0, array $draft = array(), array $delete = array() ) {
+		if ( ! self::user_access_allows( 'builder_access' ) ) {
+			$message = __( 'Nothing was saved: this site\'s Beaver Builder User Access settings do not give the connected account\'s role "Builder Access", so it cannot edit Beaver Builder layouts. An administrator can change that in Settings > Beaver Builder > User Access.', 'vibe-ai' );
+		} elseif ( self::user_access_allows( 'unrestricted_editing' ) || ( $merge_id && ! $delete && $this->only_module_settings( $merge_id, $draft ) ) ) {
+			return null;
+		} else {
+			$message = __( 'Nothing was saved: this site\'s Beaver Builder User Access settings do not give the connected account\'s role "Unrestricted Editing", so it can only change the settings of modules already on a page. Send just those to POST /wpvibe/v1/beaver/merge-page, without adding, moving or deleting nodes, changing a row or column, or restoring a revision. An administrator can change that in Settings > Beaver Builder > User Access.', 'vibe-ai' );
+		}
+		return new WP_Error( 'beaver_user_access', $message, WPVibe_Error_Contract::data( 'not_supported', false, array( 'status' => 403 ) ) );
+	}
+
+	/** Beaver answers false for a setting its version doesn't have (builder_access before 2.1), so only a registered one limits. */
+	private static function user_access_allows( $key ) {
+		if ( ! is_callable( array( 'FLBuilderUserAccess', 'get_registered_settings' ) ) ) {
+			return true;
+		}
+		$settings = FLBuilderUserAccess::get_registered_settings();
+		return ! isset( $settings[ $key ] ) || FLBuilderUserAccess::current_user_can( $key );
+	}
+
+	/** Whether every sent node is a module on the page that differs from the stored one in its settings alone. */
+	private function only_module_settings( $id, array $draft ) {
+		$base = FLBuilderModel::get_layout_data( 'published', $id );
+		foreach ( $draft as $node_id => $node ) {
+			$stored = $base[ $node_id ] ?? null;
+			if ( ! is_object( $stored ) || 'module' !== ( $stored->type ?? '' ) ) {
+				return false;
+			}
+			if ( isset( $node->settings->type ) && $node->settings->type !== ( $stored->settings->type ?? '' ) ) {
+				return false;
+			}
+			foreach ( get_object_vars( $node ) as $key => $value ) {
+				$was = $stored->$key ?? null;
+				// A position read as 0 can come back as "0".
+				if ( 'settings' !== $key && ( is_scalar( $value ) && is_scalar( $was ) ? (string) $value !== (string) $was : $value !== $was ) ) {
+					return false;
+				}
+			}
 		}
 		return true;
 	}

@@ -67,6 +67,12 @@ class WPVibe_Ask_Published {
 	 */
 	const ELEMENTOR_ANIMATIONS = 'elementor-interactions-cache';
 	/**
+	 * Core's marks on a trashed post. Deleting a revision deletes them, and delete_post_meta() then acts on the published
+	 * post it belongs to, where they mean nothing. Only the delete is let through: a written time could have core delete the
+	 * post early once it is trashed.
+	 */
+	const TRASH_MARKS = array( '_wp_trash_meta_status', '_wp_trash_meta_time' );
+	/**
 	 * A param that names a post a request writes: any name ending in "id" (core's and WooCommerce's id, content/edit's
 	 * post_id, Rank Math's objectID, AIOSEO's postId), and these. Naming too many only keeps the guard on a post.
 	 */
@@ -355,6 +361,9 @@ class WPVibe_Ask_Published {
 		if ( $delete_all && null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && self::named_holder( $meta_key, $meta_value ) ) {
 			self::$refused[] = sprintf( 'every post (meta %s)', $meta_key );
 			return false;
+		}
+		if ( ! $delete_all && in_array( (string) $meta_key, self::TRASH_MARKS, true ) ) {
+			return $check;
 		}
 		return self::guard_meta_change( $check, $post_id, $meta_key );
 	}

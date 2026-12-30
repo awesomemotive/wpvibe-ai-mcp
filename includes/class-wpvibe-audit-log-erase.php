@@ -58,11 +58,11 @@ class WPVibe_Audit_Log_Erase {
 				}
 				$last_id = (int) $row->id;
 				$new     = array(
-					'operation'      => self::redact_cut( $row->operation, $pattern, $cut_off, strlen( $row->operation ) >= 64 ),
+					'operation'      => self::redact_cut( $row->operation, $pattern, $cut_off, 64, 'strlen' ),
 					'command'        => self::redact( $row->command, $pattern ),
 					'params_json'    => self::redact_json( $row->params_json, $pattern ),
 					'dry_run_json'   => self::redact_json( $row->dry_run_json, $pattern ),
-					'result_summary' => self::redact_cut( $row->result_summary, $pattern, $cut_off, mb_strlen( (string) $row->result_summary ) >= 500 ),
+					'result_summary' => self::redact_cut( $row->result_summary, $pattern, $cut_off, 500, 'mb_strlen' ),
 				);
 				if ( false !== $new['operation'] ) {
 					// The column holds 64 characters, and [removed] can be longer than the text it replaces.
@@ -156,6 +156,10 @@ class WPVibe_Audit_Log_Erase {
 		// WordPress has no stand-in for these two on a host without mbstring.
 		$cases = function_exists( 'mb_strtolower' ) ? array( $char, mb_strtolower( $char, 'UTF-8' ), mb_strtoupper( $char, 'UTF-8' ) ) : array( $char );
 		foreach ( array_unique( $cases ) as $form ) {
+			// The i flag doesn't pair every letter with its other case (ı and I). Matched as is, so Yılmaz never takes Yilmaz.
+			if ( 1 !== preg_match( '/^' . preg_quote( $char, '/' ) . '$/iu', $form ) ) {
+				$forms[] = '(?-i:' . preg_quote( $form, '/' ) . ')';
+			}
 			$json    = strlen( $form ) > 1 ? substr( (string) wp_json_encode( $form ), 1, -1 ) : sprintf( '\\u%04x', ord( $form ) );
 			$forms[] = str_replace( '\\', '\\\\+', $json );
 			if ( rawurlencode( $form ) !== $form ) {
@@ -174,10 +178,23 @@ class WPVibe_Audit_Log_Erase {
 		return null === $new ? false : $new;
 	}
 
-	/** redact() for a column log_execution() cuts to a length: the text can be cut off at the end of a full one. */
-	private static function redact_cut( $value, $pattern, $cut_off, $full ) {
-		$new = self::redact( $value, $pattern );
-		return $full && false !== $new ? self::redact( $new, $cut_off ) : $new;
+	/**
+	 * redact() for a column log_execution() cuts to $limit by $length: the text can be cut off at the end of a full one.
+	 * One an erase shortened is filled up again with tabs, which a page doesn't show, so the next erase still finds it full.
+	 */
+	private static function redact_cut( $value, $pattern, $cut_off, $limit, $length ) {
+		if ( null === $value || $length( $value ) < $limit ) {
+			return self::redact( $value, $pattern );
+		}
+		$text = false !== strpos( $value, self::REPLACEMENT ) ? rtrim( $value, "\t" ) : $value;
+		$new  = self::redact( $text, $pattern );
+		$new  = false === $new ? false : self::redact( $new, $cut_off );
+		if ( false === $new || $new === $text ) {
+			return false === $new ? false : $value;
+		}
+		// Ending in [removed], nothing cut off is left to find.
+		$ends = self::REPLACEMENT === substr( $new, -strlen( self::REPLACEMENT ) );
+		return $ends ? $new : $new . str_repeat( "\t", max( 0, $limit - $length( $new ) ) );
 	}
 
 	/** Rewrites only the strings that match, so the rest of the JSON keeps its exact bytes ({} and [], large numbers). */

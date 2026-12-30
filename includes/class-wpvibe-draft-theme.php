@@ -249,6 +249,20 @@ class WPVibe_Draft_Theme {
 		}
 
 		$active_slug = (string) get_option( 'stylesheet' );
+		if ( false !== strpos( $active_slug, '/' ) ) {
+			return new WP_Error(
+				'theme_in_subfolder',
+				sprintf(
+					/* translators: %s: theme folder path inside wp-content/themes */
+					__( 'The active theme \'%s\' is in a subfolder of wp-content/themes, and WPVibe can only make a draft copy of a theme that sits directly in wp-content/themes. Nothing was changed.', 'vibe-ai' ),
+					$active_slug
+				) . ' ' . ( '' === $stale
+					? __( 'There is no earlier draft in the way. To build a theme WPVibe can edit, use create_classic_theme instead.', 'vibe-ai' )
+					// create_classic_theme refuses while a draft record exists, even one whose folder is gone.
+					: __( 'To build a theme WPVibe can edit, first run delete_draft_theme (it clears the record of an earlier draft whose folder is already gone, and deletes no files), then use create_classic_theme.', 'vibe-ai' ) ),
+				WPVibe_Error_Contract::data( 'not_supported', false, array( 'status' => 409 ) )
+			);
+		}
 		if ( ! WPVibe_Draft_Lock::valid_slug( $active_slug ) ) {
 			return WPVibe_Draft_Lock::conflict();
 		}

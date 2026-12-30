@@ -141,6 +141,31 @@ trait WPVibe_CLI_Cache {
 					return true;
 				},
 			),
+			'cache-enabler'  => array(
+				'name'      => 'Cache Enabler',
+				'active'    => class_exists( 'Cache_Enabler' ) || is_plugin_active( 'cache-enabler/cache-enabler.php' ),
+				'purge'     => function () {
+					// Not cache_enabler_clear_complete_cache: on multisite that one clears every site of the network.
+					if ( ! has_action( 'cache_enabler_clear_site_cache' ) ) {
+						return __( 'this Cache Enabler version has no supported purge action; update it, or clear the cache from its settings page.', 'vibe-ai' );
+					}
+					do_action( 'cache_enabler_clear_site_cache' );
+					return true;
+				},
+				'purge_url' => function ( $url ) {
+					if ( ! has_action( 'cache_enabler_clear_page_cache_by_url' ) ) {
+						return __( 'this Cache Enabler version has no supported purge action; update it, or clear the cache from its settings page.', 'vibe-ai' );
+					}
+					// It cleans the URL, then deletes the files in the folder it maps to: before 1.8.17 without stopping at its cache
+					// folder. So the check is on the cleaned URL. It also reads the query as purge options (clear=0), so none is sent.
+					$url = preg_replace( '/[?#].*$/s', '', esc_url_raw( $url, array( 'http', 'https' ) ) );
+					if ( '' === $url || false !== strpos( $url, '..' ) ) {
+						return __( 'Cache Enabler cannot purge this URL. Use the page\'s plain address, without "..".', 'vibe-ai' );
+					}
+					do_action( 'cache_enabler_clear_page_cache_by_url', $url );
+					return true;
+				},
+			),
 			// Purges its own disk cache and its Cloudflare zone; the same calls its public swcfpc_purge_cache hook makes, but these return success.
 			'super-page-cache' => array(
 				'name'      => 'Super Page Cache',

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.28.0] - 2026-12-30
+
+- Feature: Your AI can read the layout of a Beaver Builder page your account can edit, so an Editor can change an existing page and not only save one. Passwords, API keys and tokens in module settings are hidden, and a save that sends a hidden value back is refused, so it can't replace the real one.
+- Feature: `cache purge` clears Cache Enabler, for the whole site or for one page by its address, instead of saying that no page cache was found.
+- Fix: Editing a Beaver Builder page that uses a global component no longer takes the live page down. When a Beaver Builder save fails, the page gets its previous title, layout and content back.
+- Fix: With WP 2FA 4.4 or later, other apps' application passwords work again for users who have 2FA set up. The WP 2FA switch on the WPVibe page shows only with WP 2FA 4.3, the version that needs it.
+- Fix: Removing a person from the Approval Log a second time also finds an email address the log had cut off, and a name with a Turkish dotless i is found in capitals too.
+- Fix: With "Ask before changing published content" on, repeating an Elementor edit that is already staged, or staging a page title again, is no longer reported as refused after it was saved.
+- Fix: When the active theme is in a subfolder of wp-content/themes, creating a draft of it now says that such a theme can't be drafted and what to do instead, not that an earlier draft is in the way.
+- Fix: "Always allowed" on the WPVibe page now says what its settings choice covers, the WordPress address and the admin email. It no longer mentions application passwords, which WPVibe never lets your AI create.
+- Hardening: Beaver Builder saves follow the site's Settings > Beaver Builder > User Access. An account without Builder Access can't save a layout, and one without Unrestricted Editing can only change the settings of modules already on the page.
+
 ## [1.27.0] - 2026-12-29
 
 - Feature: An administrator can remove a person's name, email address or username from the Approval Log, for a privacy request, with a form on the Approval Log page in wp-admin. The text is replaced with [removed] in every entry, a longer name or address that contains it is left alone, every entry stays, and the log records who did it and how many entries changed. It can't be undone, and your AI can't do it.
