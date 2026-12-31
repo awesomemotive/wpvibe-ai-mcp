@@ -28,8 +28,14 @@ class WPVibe_App_Password_Policy {
 	// from then on every per-user and per-password answer is ours to check (#901).
 	private static $opened = false;
 
+	// Accounts allow_for_user() opened past a per-user block, by user id: their other passwords are ours to refuse too (#2411).
+	private static $opened_users = array();
+
 	// The user whose WPVibe password is being checked on this WPVibe request, for WP 2FA's API-login question (#1431).
 	private static $wp2fa_wpvibe_user = 0;
+
+	// The account an application password logged in before the REST request was named, for WP 2FA 4.4 (#2457).
+	private static $early_login = 0;
 
 	/** Runs when the plugin file loads and again on plugins_loaded. */
 	public static function init() {
@@ -62,24 +68,30 @@ class WPVibe_App_Password_Policy {
 
 	// The header alone is public; the account must also hold a password WPVibe minted, or be the one approving one on our authorize page.
 	public static function allow_for_user( $available, $user ) {
+		$user_id = $user instanceof WP_User ? $user->ID : (int) $user;
 		// When the site allowed it on its own, nothing here changes. When allow() opened it,
 		// core hands us `true` as the starting value, so it cannot short-circuit the checks below.
 		if ( $available && ! self::$opened ) {
+			unset( self::$opened_users[ $user_id ] );
 			return $available;
 		}
 		if ( ! self::enabled() || ! is_ssl() || ! self::wpvibe_request() ) {
 			return self::$opened ? false : $available;
 		}
-		if ( self::$forced || self::on_wpvibe_authorize_page() ) {
+		if ( self::$forced ) {
 			return true;
 		}
-		$user_id = $user instanceof WP_User ? $user->ID : (int) $user;
+		if ( self::on_wpvibe_authorize_page() ) {
+			self::$opened_users[ $user_id ] = true;
+			return true;
+		}
 		if ( ! $user_id || ! class_exists( 'WP_Application_Passwords' ) ) {
 			return $available;
 		}
 		// The authorize link carries a fixed app_id the approver cannot edit; the name prefix covers passwords minted before it was recorded.
 		foreach ( (array) WP_Application_Passwords::get_user_application_passwords( $user_id ) as $item ) {
 			if ( self::is_wpvibe_password( $item ) ) {
+				self::$opened_users[ $user_id ] = true;
 				return true;
 			}
 		}
@@ -88,7 +100,8 @@ class WPVibe_App_Password_Policy {
 
 	// The account may hold other application passwords; only the WPVibe one gets through the site owner's block.
 	public static function refuse_other_passwords( $error, $user, $item ) {
-		if ( self::$opened && ! self::$forced && ! self::is_wpvibe_password( $item ) && $error instanceof WP_Error ) {
+		$user_id = is_object( $user ) && isset( $user->ID ) ? (int) $user->ID : (int) $user;
+		if ( ( self::$opened || isset( self::$opened_users[ $user_id ] ) ) && ! self::$forced && ! self::is_wpvibe_password( $item ) && $error instanceof WP_Error ) {
 			// Not translated: this can run before translations may load, and with _locale=user would look up this same user again.
 			$error->add( 'wpvibe_app_password_not_wpvibe', 'Application passwords are turned off on this site except for WPVibe, and this is not a WPVibe password.' );
 		}
@@ -165,6 +178,30 @@ class WPVibe_App_Password_Policy {
 			}
 		}
 		return '';
+	}
+
+	/** Notes the account an application password logged in before WordPress named the REST request. */
+	public static function note_early_login( $user ) {
+		if ( doing_filter( 'determine_current_user' ) && ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST ) ) {
+			self::$early_login = (int) $user->ID;
+		}
+	}
+
+	/**
+	 * WP 2FA 4.4 lets an account that still has to set up 2FA use an application password only when it saw the login on the
+	 * named REST request (#2457). An earlier login is forgotten here, so WordPress checks the password again where WP 2FA
+	 * sees it. WP 2FA still decides: an account it locked stays refused.
+	 */
+	public static function repeat_early_login( $result ) {
+		global $current_user;
+		if ( self::$early_login && defined( 'REST_REQUEST' ) && REST_REQUEST
+			&& is_object( $current_user ) && self::$early_login === (int) $current_user->ID
+			&& has_action( 'application_password_did_authenticate', array( 'WP2FA\\Authenticator\\Integration_Access', 'record_application_password' ) ) ) {
+			self::$early_login = 0;
+			$current_user      = null; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- as core does for an early user 0.
+			wp_get_current_user(); // Now, so a refusal reaches core's own check later on this filter.
+		}
+		return $result;
 	}
 
 	public static function allow_wp2fa_api_login( $enabled, $user_id ) {

@@ -1949,6 +1949,8 @@ class WPVibe_REST {
 		) );
 
 		if ( is_wp_error( $response ) ) {
+			// With no status WordPress answers 500, which the host's log counts as a fault in the site (#2419).
+			$response->add_data( array( 'status' => 424 ) );
 			return $response;
 		}
 

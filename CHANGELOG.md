@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.28.1] - 2026-12-31
+
+- Fix: With WP 2FA 4.4 or later, application passwords, WPVibe's included, work again for a user who still has to set up 2FA. A user WP 2FA has locked stays locked.
+- Fix: With "Ask before changing published content" and Elementor's Agent Ready both on, repeating an Elementor edit that is already staged, or setting a page title again, is no longer reported as refused after it was saved.
+- Fix: Removing a person from the Approval Log also finds an email address or name cut off at the end of a failed command's error, and typing YILMAZ finds Yılmaz.
+- Fix: Removing a person from the Approval Log no longer blanks WPVibe's own words for what ran and whether it was approved, and it stays fast on an entry with a very long run of backslashes.
+- Fix: When your site can't fetch its own page for a page check, WPVibe answers with status 424 instead of 500, so your host's log no longer shows it as a fault in your site.
+- Hardening: While "Ask before changing published content" is on, your AI can't write to Elementor's caches of a published page, which visitors are served. Elementor still updates them itself, and clearing them still works.
+- Hardening: With "Allow for WPVibe" on and another plugin blocking application passwords for a user, only that user's WPVibe password gets through. Their other application passwords stay refused.
+
 ## [1.28.0] - 2026-12-30
 
 - Feature: Your AI can read the layout of a Beaver Builder page your account can edit, so an Editor can change an existing page and not only save one. Passwords, API keys and tokens in module settings are hidden, and a save that sends a hidden value back is refused, so it can't replace the real one.

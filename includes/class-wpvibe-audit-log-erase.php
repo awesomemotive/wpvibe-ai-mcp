@@ -16,6 +16,12 @@ class WPVibe_Audit_Log_Erase {
 	const ACTION      = 'wpvibe_audit_log_erase';
 	const REPLACEMENT = '[removed]';
 	const BATCH       = 20;
+	/**
+	 * WPVibe's own words, which stay whatever was typed (#2428): what kind of operation ran, up to the first colon (a
+	 * person's login comes after it), all of a settings change, and whether a run had an approval.
+	 */
+	const OWN_OPERATION = '\A(?-i:(?:approval_bypass|ask_published_content):(?:on|off)\z|standing_approvals:update\z|approval_log_erase:started\z|[a-z][a-z0-9_-]*(?: [a-z][a-z_-]*)*(?=:|\z))';
+	const OWN_COMMAND   = '(?-i:\A(?:(?:wp-admin|WP-CLI): Dangerously bypass approvals turned (?:on|off)|wp-admin: Ask before changing published content turned (?:on|off)|wp-admin: always allowed kinds of task changed|wp-admin: a person\'s details removed from the Approval Log)\z| \[(?:no approval: (?:bypass on|always allowed \([a-z_ ]+\))|session approval batch_[0-9a-f]+(?:,batch_[0-9a-f]+)*)\]\z)';
 
 	/** @return array|WP_Error 'changed' and 'unchecked' entry counts. */
 	public static function save_from_request( $post ) {
@@ -58,11 +64,11 @@ class WPVibe_Audit_Log_Erase {
 				}
 				$last_id = (int) $row->id;
 				$new     = array(
-					'operation'      => self::redact_cut( $row->operation, $pattern, $cut_off, 64, 'strlen' ),
-					'command'        => self::redact( $row->command, $pattern ),
+					'operation'      => self::redact_cut( $row->operation, self::keep( self::OWN_OPERATION, $pattern ), $cut_off, 64, 'strlen' ),
+					'command'        => self::redact( $row->command, self::keep( self::OWN_COMMAND, $pattern ) ),
 					'params_json'    => self::redact_json( $row->params_json, $pattern ),
 					'dry_run_json'   => self::redact_json( $row->dry_run_json, $pattern ),
-					'result_summary' => self::redact_cut( $row->result_summary, $pattern, $cut_off, 500, 'mb_strlen' ),
+					'result_summary' => self::redact_cut( $row->result_summary, $pattern, $cut_off, self::result_limit( $row->result_summary ), 'mb_strlen' ),
 				);
 				if ( false !== $new['operation'] ) {
 					// The column holds 64 characters, and [removed] can be longer than the text it replaces.
@@ -116,7 +122,9 @@ class WPVibe_Audit_Log_Erase {
 	 * @param bool $cut_off match the text's first characters (3 or more) at the very end of the value instead.
 	 */
 	private static function pattern( $text, $cut_off = false ) {
-		$chars = array_map( array( __CLASS__, 'char_pattern' ), preg_split( '//u', $text, -1, PREG_SPLIT_NO_EMPTY ) );
+		$letters  = preg_split( '//u', $text, -1, PREG_SPLIT_NO_EMPTY );
+		$chars    = array_map( array( __CLASS__, 'char_pattern' ), $letters );
+		$chars[0] = self::char_pattern( $letters[0], true );
 		if ( $cut_off ) {
 			$rest  = array_slice( $chars, 3, 61 );
 			$chars = implode( '', array_slice( $chars, 0, 3 ) ) . implode( '', array_map( function ( $char ) {
@@ -140,13 +148,25 @@ class WPVibe_Audit_Log_Erase {
 		return '/' . $before . $chars . ( $cut_off ? '\z' : $after ) . '/iu';
 	}
 
-	/** One character, and each way the log may have escaped it. The i flag can't match the case of an escaped letter. */
-	private static function char_pattern( $char ) {
+	/** $pattern, passing over what $own matches. */
+	private static function keep( $own, $pattern ) {
+		return '/' . $own . '(*SKIP)(*FAIL)|' . substr( $pattern, 1 );
+	}
+
+	/**
+	 * One character, and each way the log may have escaped it. The i flag can't match the case of an escaped letter.
+	 *
+	 * @param bool $first the text's first character: a match can start at any backslash of a run before it, so it takes 16
+	 *                    at most, or a very long run is read again from each one.
+	 */
+	private static function char_pattern( $char, $first = false ) {
+		$slashes = $first ? '\\\\{1,16}' : '\\\\+';
 		if ( preg_match( '/^[a-z0-9]$/i', $char ) ) {
-			return $char;
+			// I is also the capital of ı, which the i flag doesn't pair it with: YILMAZ finds Yılmaz too.
+			return 'I' === $char ? '(?:I|ı|' . $slashes . 'u0131|%C4%B1)' : $char;
 		}
 		// Each form once: two that match the same letter double the work for every letter of a near match.
-		$forms = array( '\\\\*' . preg_quote( $char, '/' ) );
+		$forms = array( ( $first ? '\\\\{0,16}' : '\\\\*' ) . preg_quote( $char, '/' ) );
 		if ( ' ' === $char ) {
 			$forms[] = '\+';
 		}
@@ -161,7 +181,7 @@ class WPVibe_Audit_Log_Erase {
 				$forms[] = '(?-i:' . preg_quote( $form, '/' ) . ')';
 			}
 			$json    = strlen( $form ) > 1 ? substr( (string) wp_json_encode( $form ), 1, -1 ) : sprintf( '\\u%04x', ord( $form ) );
-			$forms[] = str_replace( '\\', '\\\\+', $json );
+			$forms[] = str_replace( '\\', $slashes, $json );
 			if ( rawurlencode( $form ) !== $form ) {
 				$forms[] = preg_quote( rawurlencode( $form ), '/' );
 			}
@@ -176,6 +196,11 @@ class WPVibe_Audit_Log_Erase {
 		}
 		$new = preg_replace( $pattern, self::REPLACEMENT, $value );
 		return null === $new ? false : $new;
+	}
+
+	/** The length of a full result: 500, or for a failed or refused command the 480 WPVibe_CLI cuts its error to, after the prefix. */
+	private static function result_limit( $value ) {
+		return preg_match( '/\A(?:FAILED|REFUSED): /', (string) $value, $m ) ? 480 + strlen( $m[0] ) : 500;
 	}
 
 	/**

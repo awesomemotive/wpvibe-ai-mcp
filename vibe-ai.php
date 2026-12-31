@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Vibe AI – MCP Server for WordPress, works with Claude, ChatGPT & other AI MCP agents
  * Description: Connect any AI assistant to your WordPress site. Manage content, edit themes, and automate site tasks with Claude, ChatGPT, Cursor & more via MCP.
- * Version: 1.28.0
+ * Version: 1.28.1
  * Author: SeedProd
  * Author URI: https://wpvibe.ai
  * License: GPL-2.0-or-later
@@ -14,7 +14,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'WPVIBE_VERSION', '1.28.0' );
+define( 'WPVIBE_VERSION', '1.28.1' );
 define( 'WPVIBE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'WPVIBE_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
@@ -157,6 +157,8 @@ WPVibe_App_Password_Policy::init();
 // File scope: WP 2FA calls current_user_can() on plugins_loaded, which authenticates the request (#1431).
 add_action( 'wp_authenticate_application_password_errors', array( 'WPVibe_App_Password_Policy', 'note_wpvibe_password' ), 5, 3 );
 add_filter( 'two_factor_user_api_login_enable', array( 'WPVibe_App_Password_Policy', 'allow_wp2fa_api_login' ), 10, 2 );
+add_action( 'application_password_did_authenticate', array( 'WPVibe_App_Password_Policy', 'note_early_login' ) );
+add_filter( 'rest_authentication_errors', array( 'WPVibe_App_Password_Policy', 'repeat_early_login' ), PHP_INT_MIN );
 
 // File scope: SeedProd Pro reads this on plugins_loaded, ahead of wpvibe_init.
 add_filter( 'seedprod_allow_theme_display', array( 'WPVibe_Preview', 'allow_seedprod_theme' ) );

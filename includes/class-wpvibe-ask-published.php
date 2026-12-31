@@ -55,12 +55,16 @@ class WPVibe_Ask_Published {
 	/** The two routes an ability runs through: core's, and the plugin's for abilities core REST hides (#748). Any letter case, as WordPress matches routes (#2147). */
 	const ABILITY_RUN_ROUTE = '#^/(?:wp-abilities|wpvibe)/v1/abilities/(?P<name>[a-z0-9-]+/[a-z0-9-]+)/run/?$#i';
 	/**
-	 * Meta that is never the content: core's edit bookkeeping, the marks its _publish_post_hook() leaves for do_pings() on
-	 * every save of a published post (#2324), and the page builders' caches, which they rebuild from the content (Elementor
-	 * deletes its CSS files before it deletes _elementor_css, and writes it again on a page view; it recomputes its index of
-	 * the global classes a page uses from the page on every save, a staged one too).
+	 * Meta that is never the content: core's edit bookkeeping, and the marks its _publish_post_hook() leaves for do_pings() on
+	 * every save of a published post (#2324).
 	 */
-	const UNGUARDED_META = array( '_edit_lock', '_edit_last', '_pingme', '_encloseme', '_trackbackme', '_elementor_css', '_elementor_element_cache', '_elementor_page_assets', '_elementor_inline_svg', '_elementor_used_global_class', '_elementor_used_global_class_preview', '_elementor_global_class_usage_indexed', '_elementor_global_class_usage_indexed_preview' );
+	const UNGUARDED_META = array( '_edit_lock', '_edit_last', '_pingme', '_encloseme', '_trackbackme' );
+	/**
+	 * Elementor's caches, which it rebuilds from the content (it deletes its CSS files before it deletes _elementor_css, and
+	 * writes it again on a page view; it recomputes its index of the global classes a page uses from the page on every save,
+	 * a staged one too). Any delete is let through, but only Elementor's own write: visitors are served what they hold (#2427).
+	 */
+	const ELEMENTOR_CACHES = array( '_elementor_css', '_elementor_element_cache', '_elementor_page_assets', '_elementor_inline_svg', '_elementor_used_global_class', '_elementor_used_global_class_preview', '_elementor_global_class_usage_indexed', '_elementor_global_class_usage_indexed_preview' );
 	/**
 	 * Elementor's cache of a page's animations. Visitors' pages read it, and saving a staged edit writes the staged ones to
 	 * it (Elementor 4.4.3), so it can't be let through like the caches above.
@@ -72,6 +76,12 @@ class WPVibe_Ask_Published {
 	 * post early once it is trashed.
 	 */
 	const TRASH_MARKS = array( '_wp_trash_meta_status', '_wp_trash_meta_time' );
+	/**
+	 * Elementor's cache of a page's text for /llms-full.txt (Agent Ready). Deleting a revision deletes it from the published
+	 * post in the same way (#2415), and Elementor rebuilds it from the page. Only the delete is let through: the file serves
+	 * what is written here.
+	 */
+	const ELEMENTOR_AGENTS_CACHE = '_elementor_agents_inline_cache';
 	/**
 	 * A param that names a post a request writes: any name ending in "id" (core's and WooCommerce's id, content/edit's
 	 * post_id, Rank Math's objectID, AIOSEO's postId), and these. Naming too many only keeps the guard on a post.
@@ -358,11 +368,14 @@ class WPVibe_Ask_Published {
 	 * post the guard covers holds it, with that value when one is given.
 	 */
 	public static function guard_meta_delete( $check, $post_id, $meta_key, $meta_value = '', $delete_all = false ) {
+		if ( in_array( (string) $meta_key, self::ELEMENTOR_CACHES, true ) ) {
+			return $check;
+		}
 		if ( $delete_all && null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && self::named_holder( $meta_key, $meta_value ) ) {
 			self::$refused[] = sprintf( 'every post (meta %s)', $meta_key );
 			return false;
 		}
-		if ( ! $delete_all && in_array( (string) $meta_key, self::TRASH_MARKS, true ) ) {
+		if ( ! $delete_all && ( in_array( (string) $meta_key, self::TRASH_MARKS, true ) || self::ELEMENTOR_AGENTS_CACHE === (string) $meta_key ) ) {
 			return $check;
 		}
 		return self::guard_meta_change( $check, $post_id, $meta_key );
@@ -436,7 +449,7 @@ class WPVibe_Ask_Published {
 	/** delete_metadata_by_mid always changes the post's meta. */
 	public static function first_meta_delete_by_mid( $check, $meta_id ) {
 		$row    = self::meta_row( $check, $meta_id );
-		$post   = $row ? self::guarded_meta_post( $check, $row->post_id, $row->meta_key ) : null;
+		$post   = $row && ! in_array( (string) $row->meta_key, self::ELEMENTOR_CACHES, true ) ? self::guarded_meta_post( $check, $row->post_id, $row->meta_key ) : null;
 		$answer = $check;
 		if ( $post ) {
 			self::refuse( $post, 'meta ' . $row->meta_key );
@@ -511,7 +524,24 @@ class WPVibe_Ask_Published {
 	 * order, a rating, a builder's cache), not a change the request asked for (#2174).
 	 */
 	private static function guarded_meta_post( $check, $post_id, $meta_key ) {
-		return null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && ! self::embed_cache_write( $meta_key ) && self::named( $post_id ) ? self::guarded_post( $post_id ) : null;
+		$post = null === $check && ! in_array( (string) $meta_key, self::UNGUARDED_META, true ) && ! self::embed_cache_write( $meta_key ) && self::named( $post_id ) ? self::guarded_post( $post_id ) : null;
+		return $post && in_array( (string) $meta_key, self::ELEMENTOR_CACHES, true ) && self::elementor_writes() ? null : $post;
+	}
+
+	/**
+	 * Whether one of Elementor's classes made the meta call this filter runs in: the first caller outside this class and
+	 * core's own functions. The request's text can't tell: a quoted or JSON-escaped key doesn't read as the key.
+	 */
+	private static function elementor_writes() {
+		$core = array( 'apply_filters', 'call_user_func_array', 'update_metadata', 'add_metadata', 'update_post_meta', 'add_post_meta' );
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- reads who called, prints nothing.
+		foreach ( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ) as $frame ) {
+			$class = $frame['class'] ?? '';
+			if ( __CLASS__ !== $class && 'WP_Hook' !== $class && ( '' !== $class || ! in_array( $frame['function'], $core, true ) ) ) {
+				return 0 === strpos( $class, 'Elementor\\' );
+			}
+		}
+		return false;
 	}
 
 	/**
